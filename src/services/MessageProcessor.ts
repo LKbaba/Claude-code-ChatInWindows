@@ -6,7 +6,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { getToolStatusText, optimizeToolInput } from '../utils/utils';
-import { getModelContextWindow } from '../utils/constants';
+import { ChatEngine, getModelContextWindow } from '../utils/constants';
 import { ConversationManager } from '../managers/ConversationManager';
 import { OperationTracker } from '../managers/OperationTracker';
 import { Operation, OperationType, OperationData } from '../types/Operation';
@@ -77,6 +77,7 @@ export class MessageProcessor {
     // Intentionally NOT cleared in reset() — it is session configuration, not stream state.
     private _sessionModel: string | undefined;
     private _contextWindowTokens: number | undefined;
+    private _engine: ChatEngine = 'claude';
     // Last context occupancy reported by a MAIN-thread assistant message.
     // Subagent (sidechain) messages carry usage of their own separate small
     // context — they must not overwrite the main conversation's indicator,
@@ -158,6 +159,13 @@ export class MessageProcessor {
     public setSessionContext(model: string, contextWindowTokens: number): void {
         this._sessionModel = model;
         this._contextWindowTokens = contextWindowTokens;
+    }
+
+    /**
+     * Record which CLI engine produced the current turn so updateTotals tags the UI.
+     */
+    public setEngine(engine: ChatEngine): void {
+        this._engine = engine;
     }
 
     /**
@@ -397,14 +405,25 @@ export class MessageProcessor {
         this._lastToolName = content.name;
         this._lastToolInput = content.input;
 
-        // Optimize tool inputs for Windows compatibility
-        content.input = optimizeToolInput(
-            content.name,
-            content.input
-        );
+        // Optimize tool inputs for Windows compatibility (skipped for agy native events)
+        if (content.input && content.input.__agyRaw === true) {
+            const { __agyRaw: _ignored, ...cleanInput } = content.input;
+            content.input = cleanInput;
+            this._lastToolInput = content.input;
+        } else {
+            content.input = optimizeToolInput(
+                content.name,
+                content.input
+            );
+        }
 
-        // Track operation based on tool type
-        this._trackOperation(content, callbacks);
+        // Track operation based on tool type.
+        // Agy tool_use events carry no file content (write_to_file / read_file inputs are
+        // summaries), so undo/redo tracking would record bogus operations (e.g. a
+        // FILE_CREATE whose undo deletes the file). PRD v6 §8: undo/redo is Claude-only.
+        if (this._engine !== 'agy') {
+            this._trackOperation(content, callbacks);
+        }
         this._lastOperationTracked = true;
 
         // Send tool use message
@@ -1073,7 +1092,8 @@ export class MessageProcessor {
                 currentDuration: jsonData.duration_ms,
                 currentTurns: jsonData.num_turns,
                 currentTokensInput: currentTokensInput,
-                currentTokensOutput: currentTokensOutput
+                currentTokensOutput: currentTokensOutput,
+                engine: this._engine
             }
         });
 

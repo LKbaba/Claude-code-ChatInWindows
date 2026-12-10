@@ -1,10 +1,23 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { ChatEngine } from '../utils/constants';
 
 export interface ConversationMessage {
     timestamp: string;
     messageType: string;
     data: any;
+    /** Engine that was active when the message was produced (v5.0.1+; older files have none) */
+    engine?: ChatEngine;
+}
+
+/**
+ * Per-engine state of a chat that was continued across engines in one window.
+ * Each engine keeps its own native CLI session; `handoffCursor` is the index into
+ * `messages` up to which that engine's session has already seen the chat.
+ */
+export interface EngineHandoffState {
+    sessionIds: Partial<Record<ChatEngine, string>>;
+    handoffCursor: Partial<Record<ChatEngine, number>>;
 }
 
 export interface ConversationIndex {
@@ -16,6 +29,11 @@ export interface ConversationIndex {
     totalCost: number;
     firstUserMessage: string;
     lastUserMessage: string;
+    /** Engine active when the chat was last saved */
+    engine?: ChatEngine;
+    model?: string;
+    /** Every engine that produced dialogue in this chat, in order of first use; only set when more than one (v5.0.2+) */
+    engines?: ChatEngine[];
 }
 
 export interface ConversationData {
@@ -30,6 +48,9 @@ export interface ConversationData {
     };
     messages: ConversationMessage[];
     filename: string;
+    engine?: ChatEngine;
+    model?: string;
+    engineState?: EngineHandoffState;
 }
 
 export class ConversationManager {
@@ -58,6 +79,19 @@ export class ConversationManager {
     clearCurrentConversation(): void {
         this._currentConversation = [];
         this._conversationStartTime = undefined;
+    }
+
+    /**
+     * Drops the newest message when it satisfies `predicate`. Used to collapse
+     * back-to-back engine-switch notices into one. Returns true when removed.
+     */
+    removeLastMessageIf(predicate: (message: ConversationMessage) => boolean): boolean {
+        const last = this._currentConversation[this._currentConversation.length - 1];
+        if (last && predicate(last)) {
+            this._currentConversation.pop();
+            return true;
+        }
+        return false;
     }
 
     addMessage(message: ConversationMessage): void {
@@ -95,7 +129,10 @@ export class ConversationManager {
         currentSessionId: string | undefined,
         totalCost: number,
         totalTokensInput: number,
-        totalTokensOutput: number
+        totalTokensOutput: number,
+        engine?: ChatEngine,
+        model?: string,
+        engineState?: EngineHandoffState
     ): Promise<void> {
         if (!this._conversationsPath || this._currentConversation.length === 0) {return;}
         if(!currentSessionId) {return;}
@@ -128,7 +165,10 @@ export class ConversationManager {
                     output: totalTokensOutput
                 },
                 messages: this._currentConversation,
-                filename
+                filename,
+                ...(engine ? { engine } : {}),
+                ...(model ? { model } : {}),
+                ...(engineState ? { engineState } : {})
             };
 
             const filePath = path.join(this._conversationsPath, filename);
@@ -150,6 +190,14 @@ export class ConversationManager {
         const firstUserMessage = userMessages.length > 0 ? userMessages[0].data : 'No user message';
         const lastUserMessage = userMessages.length > 0 ? userMessages[userMessages.length - 1].data : firstUserMessage;
 
+        // Engines that took part in the dialogue (messages before v5.0.1 carry no `engine` and are skipped)
+        const enginesUsed: ChatEngine[] = [];
+        for (const m of conversationData.messages) {
+            if ((m.messageType === 'userInput' || m.messageType === 'output') && m.engine && !enginesUsed.includes(m.engine)) {
+                enginesUsed.push(m.engine);
+            }
+        }
+
         // Create or update index entry
         const indexEntry: ConversationIndex = {
             filename: filename,
@@ -159,7 +207,10 @@ export class ConversationManager {
             messageCount: conversationData.messageCount,
             totalCost: conversationData.totalCost,
             firstUserMessage: firstUserMessage.substring(0, 100), // Truncate for storage
-            lastUserMessage: lastUserMessage.substring(0, 100)
+            lastUserMessage: lastUserMessage.substring(0, 100),
+            ...(conversationData.engine ? { engine: conversationData.engine } : {}),
+            ...(conversationData.model ? { model: conversationData.model } : {}),
+            ...(enginesUsed.length > 1 ? { engines: enginesUsed } : {})
         };
 
         // Remove any existing entry for this session (in case of updates)

@@ -92,8 +92,9 @@ export class McpConfigManager {
 
     /**
      * Delete the temp dir that holds a config file written by buildMcpConfig().
-     * Called when the CLI process that used it has exited. The exact path is
-     * known, so this never touches another window's config.
+     * Called when the CLI process that used it has exited, or right after a
+     * build whose caller only needed the merged server list (agy MCP sync).
+     * The exact path is known, so this never touches another window's config.
      */
     public removeMcpConfigDir(configPath: string | null | undefined): void {
         if (!configPath) {
@@ -106,7 +107,7 @@ export class McpConfigManager {
         }
         try {
             fs.rmSync(dir, { recursive: true, force: true });
-            debugLog('McpConfigManager', `Removed MCP config dir after CLI exit: ${dir}`);
+            debugLog('McpConfigManager', `Removed MCP temp config dir: ${dir}`);
         } catch (error) {
             debugWarn('McpConfigManager', `Failed to remove MCP config dir: ${dir}`, error);
         }

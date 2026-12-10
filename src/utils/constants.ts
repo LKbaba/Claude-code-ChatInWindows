@@ -28,6 +28,22 @@ export const VALID_MODELS = [
 export type ValidModel = typeof VALID_MODELS[number];
 
 /**
+ * Active backend CLI engine
+ */
+export type ChatEngine = 'claude' | 'agy';
+
+/**
+ * Last known usage of one subscription limit window (5-hour or weekly),
+ * shared by Claude CLI rate_limit_event and Antigravity `agy usage`.
+ */
+export interface RateLimitWindowState {
+    utilization: number;            // 0-1 share of the window's limit already used
+    status: string;                 // allowed | allowed_warning | rejected
+    resetsAt?: number;              // Unix seconds; past it the webview shows 0%
+    updatedAt: number;              // ms timestamp of the event
+}
+
+/**
  * Model ID to display name mapping (single source of truth)
  */
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
@@ -108,15 +124,71 @@ export const PICKER_MODELS: readonly PickerModelInfo[] = [
 /**
  * Whether the plugin may pass `--effort <level>` for this model
  */
-export function isEffortLevelSupported(modelId: string, level: string): level is EffortLevel {
+/**
+ * Antigravity (agy CLI) model metadata.
+ * `effort` is kept as 'all' for PickerModelInfo compatibility; actual allowed levels
+ * are governed by `efforts` (null = fixed model, no --effort flag).
+ */
+export interface AgyModelInfo extends PickerModelInfo {
+    group: 'gemini' | 'claude_gpt';
+    label: string;
+    efforts: EffortLevel[] | null;
+}
+
+/**
+ * Fallback Antigravity model catalog when `agy models` has not been fetched yet or fails.
+ * Source: local `agy models` output on agy 1.5.25 (2026-12-06).
+ */
+export const AGY_FALLBACK_MODELS: readonly AgyModelInfo[] = [
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon', group: 'gemini', effort: 'all', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', group: 'gemini', effort: 'all', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', group: 'gemini', effort: 'all', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', group: 'claude_gpt', effort: 'all', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', group: 'claude_gpt', effort: 'all', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', group: 'gemini', effort: 'all', efforts: null, defaultEffort: null, defaultHidden: true },
+    { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', group: 'gemini', effort: 'all', efforts: null, defaultEffort: null, defaultHidden: true },
+    { id: 'gemini-pro-orchestrator-argon', label: 'Orchestrator (Argon)', group: 'gemini', effort: 'all', efforts: null, defaultEffort: null, defaultHidden: true }
+];
+
+function isEffortLevelSupportedIn(
+    models: readonly PickerModelInfo[],
+    modelId: string,
+    level: string
+): level is EffortLevel {
     if (!(EFFORT_LEVELS as readonly string[]).includes(level)) {
         return false;
     }
-    const info = PICKER_MODELS.find(m => m.id === modelId);
+    const info = models.find(m => m.id === modelId);
     if (!info || info.effort === 'none' || info.effort === 'cli') {
         return false;
     }
     return !(info.effort === 'no-xhigh' && level === 'xhigh');
+}
+
+/**
+ * Whether the plugin may pass `--effort <level>` for this Claude model
+ */
+export function isEffortLevelSupported(modelId: string, level: string): level is EffortLevel {
+    return isEffortLevelSupportedIn(PICKER_MODELS, modelId, level);
+}
+
+/**
+ * Whether the plugin may pass `--effort <level>` for an Antigravity (agy) model.
+ * Uses the model's explicit `efforts` array (null means no effort flag is accepted).
+ */
+export function isAgyEffortSupported(
+    models: readonly AgyModelInfo[],
+    modelId: string,
+    level: string
+): level is EffortLevel {
+    if (!(EFFORT_LEVELS as readonly string[]).includes(level)) {
+        return false;
+    }
+    const info = models.find(m => m.id === modelId);
+    if (!info || !info.efforts) {
+        return false;
+    }
+    return info.efforts.includes(level as EffortLevel);
 }
 
 /**
@@ -178,7 +250,28 @@ export const TOOL_STATUS_MAP: Record<string, string> = {
     'LS': 'Listing directory',
     // MCP tools
     'mcp__context7__resolve-library-id': 'Resolving library via Context7',
-    'mcp__context7__query-docs': 'Querying docs via Context7'
+    'mcp__context7__query-docs': 'Querying docs via Context7',
+    // Antigravity (agy 1.5.25) native tool names (fallback when not mapped to a Claude tool name)
+    'view_file': 'Reading file',
+    'read_file': 'Reading file',
+    'write_to_file': 'Writing file',
+    'write_file': 'Writing file',
+    'replace_file_content': 'Editing file',
+    'multi_replace_file_content': 'Editing file',
+    'sed_file': 'Editing file',
+    'run_command': 'Executing command',
+    'grep_search': 'Searching',
+    'find_by_name': 'Finding files',
+    'list_dir': 'Listing directory',
+    'search_web': 'Searching web',
+    'read_url_content': 'Fetching URL',
+    'invoke_subagent': 'Launching subagent',
+    'browser_subagent': 'Launching subagent',
+    'manage_task': 'Updating tasks',
+    'call_mcp_tool': 'Calling MCP tool',
+    'notebook_edit': 'Editing notebook',
+    'generate_image': 'Generating image',
+    'schedule': 'Scheduling'
 };
 
 /**
@@ -229,7 +322,12 @@ export const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
     // 200K-context models
     'claude-opus-4-5': 200_000,
     'claude-sonnet-4-5': 200_000,
-    'claude-haiku-4-5': 200_000
+    'claude-haiku-4-5': 200_000,
+    // Antigravity Gemini 4 models (agy 1.5.25, 2026-12-06)
+    'gemini-4-neon': 1_000_000,
+    'gemini-4-carbon': 1_000_000,
+    'gemini-4-hydrogen': 1_000_000,
+    'gemini-pro-orchestrator': 1_000_000
 };
 
 /**
@@ -246,7 +344,8 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000;
 export function normalizeModelId(modelId: string): string {
     return modelId
         .replace(/\[1m\]$/i, '')
-        .replace(/-\d{8}$/, '');
+        .replace(/-\d{8}$/, '')
+        .replace(/-(low|medium|high|xhigh)$/, '');
 }
 
 /**

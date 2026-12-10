@@ -291,9 +291,32 @@ export class WindowsCompatibility {
         return cwd;
     }
 
-    getEnvironmentInfo(): string {
+    /**
+     * Environment banner prepended to the first message of a conversation.
+     * Claude Code gets the short form (its own system prompt already covers headless
+     * constraints via --append-system-prompt). The Antigravity CLI has no equivalent
+     * flag, so the agy variant also carries the shell facts verified on agy 1.5.25:
+     * run_command executes in Windows PowerShell 5.1 (not Git Bash), and each reply
+     * is a fresh CLI process.
+     */
+    getEnvironmentInfo(engine: 'claude' | 'agy' = 'claude'): string {
         const osRelease = require('os').release();
         const shell = process.env.SHELL || 'default';
+
+        if (engine === 'agy') {
+            const headless = 'Each reply runs in a fresh CLI process that exits when the reply ends: background processes, timers, watchers and scheduled tasks do not survive between replies, so finish work within one reply or persist progress to files. Project rules in AGENTS.md / GEMINI.md apply.';
+            const timeoutHint = ' Always set NotificationTimeoutSeconds on non-daemon run_command calls (30-60s for quick/SSH commands, 120-300s for builds/tests) and use < /dev/null + timeout on non-interactive remote commands so nothing hangs on stdin EOF.';
+            if (process.platform === 'win32') {
+                const gitBash = this.findGitBashPath();
+                const bashHint = gitBash
+                    ? ` NEVER pass inline quotes, backslashes, or multiline heredocs to bash.exe -lc or ssh from PowerShell 5.1 (it strips quotes and causes hangs on stdin EOF); instead write a standalone .sh file with write_file and execute & "${gitBash}" path/to/script.sh.`
+                    : ' NEVER pass inline quotes, backslashes, or multiline heredocs to external .exe binaries from PowerShell 5.1 (it strips quotes and causes hangs on stdin EOF); write a standalone script file instead.';
+                return `[SYSTEM INFO: You are running on Windows ${osRelease} inside the Claude Code ChatUI extension for VS Code, driven through the headless Antigravity CLI (agy). run_command executes in Windows PowerShell 5.1, NOT Bash: chain commands with ";", read variables as $env:NAME, and quote paths containing spaces.${bashHint}${timeoutHint} Use Windows paths; the file system is case-insensitive. ${headless}]\n\n`;
+            } else if (process.platform === 'darwin') {
+                return `[SYSTEM INFO: You are running on macOS ${osRelease} inside the Claude Code ChatUI extension for VS Code, driven through the headless Antigravity CLI (agy). run_command executes in the login shell (${shell}). Use Unix-style paths and commands.${timeoutHint} ${headless}]\n\n`;
+            }
+            return `[SYSTEM INFO: You are running inside the Claude Code ChatUI extension for VS Code, driven through the headless Antigravity CLI (agy).${timeoutHint} ${headless}]\n\n`;
+        }
 
         if (process.platform === 'win32') {
             return `[SYSTEM INFO: You are running on Windows ${osRelease}. Shell: Git Bash. Use Windows-compatible commands and paths. File system is case-insensitive.]\n\n`;
@@ -301,6 +324,19 @@ export class WindowsCompatibility {
             return `[SYSTEM INFO: You are running on macOS ${osRelease}. Shell: ${shell}. Use Unix-style paths and commands.]\n\n`;
         }
         return '';
+    }
+
+    /**
+     * Git Bash location for the agy environment banner and AGENTS.md rules:
+     * the configured `windows.gitBashPath` if it exists, otherwise the default Git for Windows path.
+     */
+    public findGitBashPath(): string | undefined {
+        const configured = vscode.workspace.getConfiguration('claudeCodeChatUI').get<string>('windows.gitBashPath');
+        if (configured && fs.existsSync(configured)) {
+            return configured;
+        }
+        const fallback = 'C:\\Program Files\\Git\\bin\\bash.exe';
+        return fs.existsSync(fallback) ? fallback : undefined;
     }
 
     async createTerminal(

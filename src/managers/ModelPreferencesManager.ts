@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { EffortLevel, PICKER_MODELS, isEffortLevelSupported } from '../utils/constants';
+import { EffortLevel, PICKER_MODELS, PickerModelInfo, isEffortLevelSupported } from '../utils/constants';
 import { debugLog } from '../services/DebugLogger';
 
 /**
@@ -18,11 +18,25 @@ export interface EffortEnvOverride {
  * Snapshot sent to the webview (message type 'modelConfig')
  */
 export interface ModelConfigSnapshot {
-    models: typeof PICKER_MODELS;
+    models: readonly PickerModelInfo[];
     effortByModel: Record<string, EffortLevel>;
     hiddenModels: string[];
     effortEnvOverride?: EffortEnvOverride;
 }
+
+export interface ModelPreferencesOptions {
+    keyPrefix: 'claude' | 'agy';
+    getModels: () => readonly PickerModelInfo[];
+    isEffortSupported: (modelId: string, level: string) => level is EffortLevel;
+    alwaysVisible?: string;
+}
+
+const CLAUDE_DEFAULT_OPTIONS: ModelPreferencesOptions = {
+    keyPrefix: 'claude',
+    getModels: () => PICKER_MODELS,
+    isEffortSupported: isEffortLevelSupported,
+    alwaysVisible: 'default'
+};
 
 /**
  * Per-model preferences from the model picker's Config panel:
@@ -33,24 +47,28 @@ export interface ModelConfigSnapshot {
  * matching how the CLI itself saves effort per model.
  */
 export class ModelPreferencesManager {
-    private static readonly EFFORT_KEY = 'claude.effortByModel';
-    private static readonly HIDDEN_KEY = 'claude.hiddenModels';
-    // Default-hidden models (defaultHidden in PICKER_MODELS) the user turned on
-    private static readonly SHOWN_KEY = 'claude.shownModels';
+    private readonly _effortKey: string;
+    private readonly _hiddenKey: string;
+    // Default-hidden models (defaultHidden in model catalog) the user turned on
+    private readonly _shownKey: string;
 
-    // Default is the permanent fallback, so it can never be hidden
-    private static readonly ALWAYS_VISIBLE = 'default';
-
-    constructor(private readonly _globalState: vscode.Memento) {}
+    constructor(
+        private readonly _globalState: vscode.Memento,
+        private readonly _options: ModelPreferencesOptions = CLAUDE_DEFAULT_OPTIONS
+    ) {
+        this._effortKey = `${this._options.keyPrefix}.effortByModel`;
+        this._hiddenKey = `${this._options.keyPrefix}.hiddenModels`;
+        this._shownKey = `${this._options.keyPrefix}.shownModels`;
+    }
 
     /**
      * Saved effort levels, dropping entries that are no longer valid for their model
      */
     public getEffortMap(): Record<string, EffortLevel> {
-        const raw = this._globalState.get<Record<string, string>>(ModelPreferencesManager.EFFORT_KEY) || {};
+        const raw = this._globalState.get<Record<string, string>>(this._effortKey) || {};
         const result: Record<string, EffortLevel> = {};
         for (const [modelId, level] of Object.entries(raw)) {
-            if (isEffortLevelSupported(modelId, level)) {
+            if (this._options.isEffortSupported(modelId, level)) {
                 result[modelId] = level;
             }
         }
@@ -61,10 +79,10 @@ export class ModelPreferencesManager {
      * Models hidden by the user, plus default-hidden models the user has not turned on
      */
     public getHiddenModels(): string[] {
-        const hidden = new Set(this._globalState.get<string[]>(ModelPreferencesManager.HIDDEN_KEY) || []);
-        const shown = new Set(this._globalState.get<string[]>(ModelPreferencesManager.SHOWN_KEY) || []);
-        return PICKER_MODELS
-            .filter(m => m.id !== ModelPreferencesManager.ALWAYS_VISIBLE)
+        const hidden = new Set(this._globalState.get<string[]>(this._hiddenKey) || []);
+        const shown = new Set(this._globalState.get<string[]>(this._shownKey) || []);
+        return this._options.getModels()
+            .filter(m => !this._options.alwaysVisible || m.id !== this._options.alwaysVisible)
             .filter(m => hidden.has(m.id) || (m.defaultHidden && !shown.has(m.id)))
             .map(m => m.id);
     }
@@ -77,6 +95,14 @@ export class ModelPreferencesManager {
     }
 
     /**
+     * Default effort advertised by the model catalog, or null when fixed/unspecified
+     */
+    public getDefaultEffort(modelId: string): EffortLevel | null {
+        const info = this._options.getModels().find(m => m.id === modelId);
+        return info ? info.defaultEffort : null;
+    }
+
+    /**
      * @param level 'auto' clears the saved level
      * @returns false when the model/level combination is not allowed
      */
@@ -84,13 +110,13 @@ export class ModelPreferencesManager {
         const map = this.getEffortMap();
         if (level === 'auto') {
             delete map[modelId];
-        } else if (isEffortLevelSupported(modelId, level)) {
+        } else if (this._options.isEffortSupported(modelId, level)) {
             map[modelId] = level;
         } else {
             return false;
         }
-        await this._globalState.update(ModelPreferencesManager.EFFORT_KEY, map);
-        debugLog('ModelPreferencesManager', 'Effort level saved', { modelId, level });
+        await this._globalState.update(this._effortKey, map);
+        debugLog('ModelPreferencesManager', 'Effort level saved', { prefix: this._options.keyPrefix, modelId, level });
         return true;
     }
 
@@ -99,15 +125,16 @@ export class ModelPreferencesManager {
      * @returns false when the model cannot be hidden
      */
     public async setHidden(modelId: string, hidden: boolean, selectedModel: string): Promise<boolean> {
-        if (!PICKER_MODELS.some(m => m.id === modelId)) {
+        const models = this._options.getModels();
+        if (!models.some(m => m.id === modelId)) {
             return false;
         }
-        if (hidden && (modelId === ModelPreferencesManager.ALWAYS_VISIBLE || modelId === selectedModel)) {
+        if (hidden && ((this._options.alwaysVisible && modelId === this._options.alwaysVisible) || modelId === selectedModel)) {
             return false;
         }
-        const hiddenSet = new Set(this._globalState.get<string[]>(ModelPreferencesManager.HIDDEN_KEY) || []);
-        const shownSet = new Set(this._globalState.get<string[]>(ModelPreferencesManager.SHOWN_KEY) || []);
-        const defaultHidden = PICKER_MODELS.some(m => m.id === modelId && m.defaultHidden);
+        const hiddenSet = new Set(this._globalState.get<string[]>(this._hiddenKey) || []);
+        const shownSet = new Set(this._globalState.get<string[]>(this._shownKey) || []);
+        const defaultHidden = models.some(m => m.id === modelId && m.defaultHidden);
         if (hidden) {
             hiddenSet.add(modelId);
             shownSet.delete(modelId);
@@ -117,17 +144,17 @@ export class ModelPreferencesManager {
                 shownSet.add(modelId);
             }
         }
-        await this._globalState.update(ModelPreferencesManager.HIDDEN_KEY, Array.from(hiddenSet));
-        await this._globalState.update(ModelPreferencesManager.SHOWN_KEY, Array.from(shownSet));
-        debugLog('ModelPreferencesManager', 'Model visibility saved', { modelId, hidden });
+        await this._globalState.update(this._hiddenKey, Array.from(hiddenSet));
+        await this._globalState.update(this._shownKey, Array.from(shownSet));
+        debugLog('ModelPreferencesManager', 'Model visibility saved', { prefix: this._options.keyPrefix, modelId, hidden });
         return true;
     }
 
     public async reset(): Promise<void> {
-        await this._globalState.update(ModelPreferencesManager.EFFORT_KEY, undefined);
-        await this._globalState.update(ModelPreferencesManager.HIDDEN_KEY, undefined);
-        await this._globalState.update(ModelPreferencesManager.SHOWN_KEY, undefined);
-        debugLog('ModelPreferencesManager', 'Model preferences reset');
+        await this._globalState.update(this._effortKey, undefined);
+        await this._globalState.update(this._hiddenKey, undefined);
+        await this._globalState.update(this._shownKey, undefined);
+        debugLog('ModelPreferencesManager', 'Model preferences reset', { prefix: this._options.keyPrefix });
     }
 
     /**
@@ -135,10 +162,12 @@ export class ModelPreferencesManager {
      */
     public getSnapshot(workspaceRoot?: string): ModelConfigSnapshot {
         return {
-            models: PICKER_MODELS,
+            models: this._options.getModels(),
             effortByModel: this.getEffortMap(),
             hiddenModels: this.getHiddenModels(),
-            effortEnvOverride: ModelPreferencesManager.detectEffortEnvOverride(workspaceRoot)
+            effortEnvOverride: this._options.keyPrefix === 'claude'
+                ? ModelPreferencesManager.detectEffortEnvOverride(workspaceRoot)
+                : undefined
         };
     }
 

@@ -2,6 +2,48 @@
 
 All notable changes to the Claude Code ChatUI extension will be documented in this file.
 
+## [5.0.4] - 2026-12-10
+
+### Added
+- **Shared Claude Code project memory for Antigravity (`AgyMemoryBridge`)** — Antigravity now shares the workspace's native Claude Code auto-memory directory (`~/.claude/projects/<project>/memory/`, supporting git worktrees, `autoMemoryDirectory`, and Windows drive-letter casing) with zero Python dependencies and zero extra repo files. On the first turn of an Antigravity chat, a bounded hot slice of `MEMORY.md` (up to 80 lines / 6 KB) is injected automatically (skipped if the workspace already defines a `SessionStart` memory hook in `.agents/hooks.json`), while the managed runtime rules block supplies the directory path and bidirectional read/write protocol so new learnings written by Antigravity are immediately visible back in Claude Code. Controlled by `claudeCodeChatUI.agy.shareClaudeMemory` (default on) in Settings → Antigravity CLI
+- **Auto-managed workspace runtime rules (`AGENTS.md` / `GEMINI.md`)** — switching to Antigravity, opening the panel in Antigravity mode, or starting an Antigravity chat automatically maintains a marker-bounded rule block (`<!-- claude-code-chatui:agy-env:start --> ... <!-- end -->`, preserving all user-authored text outside the markers; opt-out via `claudeCodeChatUI.agy.autoManageAgentsMd`). Enforces Windows PowerShell 5.1 quoting safety (write standalone `.sh`/`.ps1` scripts instead of inline quotes/heredocs to `bash.exe -lc` or `ssh`), mandatory `NotificationTimeoutSeconds` + `< /dev/null` / `timeout` anti-hang bounds, headless per-turn constraints, and a pointer to workspace `CLAUDE.md`. Automatically routes to `GEMINI.md` (and migrates any older managed block out of `AGENTS.md`) whenever `GEMINI.md` exists or `CLAUDE.md` imports `@AGENTS.md`, so Antigravity-only PowerShell rules never leak into Claude Code
+
+### Fixed
+- **Antigravity Windows environment banner** — removed the misleading `& "...\bash.exe" -lc "<command>"` inline example from `WindowsCompatibility.getEnvironmentInfo('agy')` that triggered PowerShell 5.1 native-argument quote stripping and stdin EOF hangs; aligned the banner with the `AGENTS.md` / `GEMINI.md` script-file and `NotificationTimeoutSeconds` guidance
+
+## [5.0.3] - 2026-12-08
+
+### Fixed
+- **Antigravity auto-compaction** — `AgyProcessService` now injects `AGY_CLI_AUTO_COMPACT_OVERRIDE` from `claudeCodeChatUI.contextWindowTokens` (default `400000`, clamped to the model's context window), matching the Context Window indicator denominator and Claude CLI's `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. `AgyEventTranslator` now translates `agy`'s `checkpoint` step into `compact_boundary` (reporting pre-compaction tokens) so the chat renders the `🗜️ 已自动压缩` divider instead of silently dropping it
+- **Antigravity error visibility** — `AgyEventTranslator` now emits `result.error` when `agy` exits with `status: "ERROR"` (e.g. context budget or upstream failures) instead of letting the turn finish with a blank reply
+- **Manual Compact state hygiene** — pre-compaction history now preserves engine, model, and dual-engine hand-off metadata (`AGY` / `AGY+CC` badges); parked session IDs and hand-off cursors are cleared on manual Compact; summary messages record their engine color; empty/failed compactions always reset `_isCompactMode` and dismiss the compacting banner; long Antigravity conversations are capped at 150K chars before summarizing to stay within `agy`'s 192 KB single-message limit
+- **Antigravity `/` slash commands in terminal** — launches `agy` directly with `-i /<command>` (and `--conversation <id>` when active) instead of sending a bare `agy /<command>` string that PowerShell and `agy` rejected
+
+## [5.0.2] - 2026-12-06
+
+### Added
+- **Antigravity engine** — a `Claude Code | ✦ Antigravity` switch at the top of the model picker runs your chats through Google's Antigravity CLI (`agy`, 1.5.25+) with your Google AI Ultra subscription instead of the Claude CLI. Models are read from `agy models` (Gemini 4 Neon / Carbon / Hydrogen, plus Claude Opus 5.5 and Sonnet 5.5 via Antigravity quota) with per-model effort in Model Config, kept separate from your Claude choices. Replies, tool cards (read / write / edit / run_command / search / subagents / MCP), Plan First, Thinking Mode, language mode, `@` files, images and Restore checkpoint all work the same way; **switching engines keeps the chat in the window**: each engine continues its own CLI session, and the other engine's part of the conversation is handed over as a transcript with your next message (user/assistant text, tool calls as one-liners, capped at 40K characters), so you can alternate Claude Code and Antigravity in one chat. Antigravity bubbles are violet, History entries carry an `AGY` badge (`AGY+CC` when both engines took part)
+- **Blue quota rings** (Week / 5h) showing the Antigravity usage of the group the selected model belongs to (Gemini or Claude/GPT), from `agy usage`. Quota is per model group, not per model, so the tooltip lists both groups with their reset times, the current model's group first (`▸`)
+- **Cost on Antigravity turns** — the per-request stats line and the status bar show the same `$` figure as Claude Code, in blue. agy reports no price, so the turn is priced at the model's public API list price (Google AI Studio / Vertex pricing, 2026-12-06: Hydrogen $1.50/$7.50, Neon $3/$15, Carbon $4/$20 per 1M tokens, cache reads at 5%; Claude via Antigravity uses the same table as the Claude engine). agy counts thinking tokens separately from output; they are billed as output like Google does and folded into the `out` count. The tooltip says it is an estimate covered by your subscription; History entries get the amount too
+- **Share Claude Code skills with Antigravity** (Skills modal in Antigravity mode, or Settings → Antigravity CLI; off by default). Adds one `inherits` entry to `~/.gemini/config/skills.json` pointing at a manifest of `~/.claude/skills` and plugin skill folders — no copies. Verified: agy lists every skill that has a `SKILL.md`. Turning it off removes exactly what was added
+- **Share plugin MCP servers with Antigravity** (Settings → Antigravity CLI; off by default). Writes the enabled MCP servers from Settings → MCP Servers into `~/.gemini/config/mcp_config.json`. API keys from secure storage are **not** written to that file: they are passed only to the agy process started by the extension (agy's MCP servers inherit its environment, verified on 1.5.25). Servers you added to agy yourself are never touched; a name clash keeps yours
+- **Antigravity environment banner** — the first message of an Antigravity chat tells the model it runs inside the extension through headless `agy`, that `run_command` is Windows PowerShell 5.1 (not Bash) with the Git Bash path for Bash-only commands, and that each reply is a fresh CLI process (no background jobs across replies). Custom instructions for Antigravity go in `~/.gemini/GEMINI.md` or the project's `GEMINI.md` / `AGENTS.md`
+- Settings → **Antigravity CLI**: detected path / version, executable path override, permission mode (`--dangerously-skip-permissions` or `--mode accept-edits` following `~/.gemini/antigravity-cli/settings.json`), Windows console-flash suppression, Re-detect
+- **Output channel "Claude Code ChatUI"** mirrors the debug log (View → Output) when `debug.enabled` is on, for hosts where extension-host `console.log` no longer reaches the Debug Console
+
+### Changed
+- Antigravity reply bubbles are violet (left bar, label, icon and the per-turn `$` estimate); the earlier flat blue was too close to the user bubble to stand out next to Claude's green
+- Toggling engines back and forth without sending a message keeps a single "Switched to …" notice instead of stacking one per click
+- Compute Mode, Tools, Plugins and Hooks buttons hide in Antigravity mode (they only affect the Claude CLI); Skills stays
+- Opening an older chat from History now also restores its session id, so the next message continues that conversation instead of silently starting a new one (Claude and Antigravity)
+
+### Known limits (Antigravity)
+- Undo/redo of single edits is Claude-only (agy events carry no file contents); use Restore checkpoint. Read cards show a summary, Edit/Write cards show the file name only
+- Workspace-level `.claude/skills` are not shared (agy only accepts in-repo paths for that); add a `.agents/skills.json` to the repo yourself if you need them
+- Shared MCP servers that need an API key only authenticate in agy runs started by this extension
+- 📈 Usage Statistics still reads only the Claude CLI's `~/.claude/projects` logs, so Antigravity turns do not appear there (agy keeps its sessions in SQLite with undocumented protobuf payloads). Antigravity usage is visible in the per-turn stats line, the status bar and the blue quota ring
+- The `$` figure on a turn is the conversation's running total, on both engines (Claude CLI's `total_cost_usd` and agy's `result.usage` are cumulative across `--resume` / `--conversation`); token counts are per turn
+
 ## [4.2.0] - 2026-11-24
 
 ### Added

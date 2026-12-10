@@ -828,6 +828,10 @@ export class ClaudeProcessService {
 
             debugLog('ClaudeProcessService', `Cleaned up ${files.length} temp file(s) recursively`);
         } catch (error) {
+            // vscode.workspace.fs rejects with "Canceled" when the extension host is shutting down
+            if ((error as any)?.name === 'Canceled') {
+                return;
+            }
             debugError('ClaudeProcessService', 'Error during recursive temp file cleanup', error);
         }
     }

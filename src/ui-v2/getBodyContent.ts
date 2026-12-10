@@ -6,7 +6,7 @@ export function getBodyContent(): string {
 	<div class="header">
 		<div style="display: flex; align-items: center;">
 			<h2>Claude Code Chat</h2>
-			<span id="versionDisplay" style="font-size: 12px; color: var(--vscode-descriptionForeground); margin-left: 8px; opacity: 0.7; align-self: flex-end; margin-bottom: 2px;">v4.2.0</span>
+			<span id="versionDisplay" style="font-size: 12px; color: var(--vscode-descriptionForeground); margin-left: 8px; opacity: 0.7; align-self: flex-end; margin-bottom: 2px;">v5.0.4</span>
 			<!-- <div id="sessionInfo" class="session-badge" style="display: none;">
 				<span class="session-icon">💬</span>
 				<span id="sessionId">-</span>
@@ -79,28 +79,28 @@ export function getBodyContent(): string {
 							</button>
 
 							<!-- Compute mode selector -->
-							<button class="model-selector" id="modeSelector" onclick="showModeSelector()" title="Select compute mode">
+							<button class="model-selector claude-only" id="modeSelector" onclick="showModeSelector()" title="Select compute mode">
 								<span id="selectedMode">Auto</span>
 								<svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor">
 									<path d="M1 2.5l3 3 3-3"></path>
 								</svg>
 							</button>
 
-							<button class="tools-btn" onclick="showToolsModal()" title="Configure tools">
+							<button class="tools-btn claude-only" onclick="showToolsModal()" title="Configure tools">
 								Tools: All
 								<svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor">
 									<path d="M1 2.5l3 3 3-3"></path>
 								</svg>
 							</button>
 
-							<button class="plugins-btn" id="plugins-button" onclick="showPluginsModal()" title="View all plugins">
+							<button class="plugins-btn claude-only" id="plugins-button" onclick="showPluginsModal()" title="View all plugins">
 								Plugins: All
 								<svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor">
 									<path d="M1 2.5l3 3 3-3"></path>
 								</svg>
 							</button>
 
-							<button class="plugins-btn" id="hooks-button" onclick="showHooksModal()" title="Manage hooks">
+							<button class="plugins-btn claude-only" id="hooks-button" onclick="showHooksModal()" title="Manage hooks">
 								Hooks: All
 								<svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor">
 									<path d="M1 2.5l3 3 3-3"></path>
@@ -165,7 +165,7 @@ export function getBodyContent(): string {
 	</div>
 
 	<div class="beta-warning">
-		In Beta. All Claude Code tools are allowed. Use at your own risk.
+		<span id="betaWarningText">In Beta. All Claude Code tools are allowed. Use at your own risk.</span>
 	</div>
 
 	<!-- File picker modal -->
@@ -331,6 +331,12 @@ export function getBodyContent(): string {
 			<div class="skills-status" id="skills-status">
 				Loading skills...
 			</div>
+			<!-- Antigravity only: opt-in switch that exposes these skills to agy via ~/.gemini/config/skills.json -->
+			<label class="agy-only skills-share-row" title="Writes an 'inherits' entry to ~/.gemini/config/skills.json. Affects every agy session on this machine.">
+				<input type="checkbox" id="agy-share-skills" onchange="updateAgySetting('agy.shareClaudeSkills', this.checked)">
+				<span>Share these skills with Antigravity</span>
+				<span id="agy-share-skills-hint" class="skills-share-hint"></span>
+			</label>
 			<div id="skillsList" class="skills-list">
 				<!-- Skills will be dynamically populated -->
 			</div>
@@ -563,6 +569,58 @@ export function getBodyContent(): string {
 							Just ask, e.g. "have Codex review this change".
 						</p>
 					</div>
+
+					<!-- Antigravity CLI (agy) -->
+					<div class="settings-subsection agy-settings-subsection">
+						<div style="font-weight: 600; font-size: 12px;"><span class="engine-badge">✦</span>Antigravity CLI</div>
+						<p id="agy-detect-status" style="font-size: 11px; color: var(--vscode-descriptionForeground); margin: 4px 0 8px 0;"></p>
+						<div style="margin-bottom: 8px;">
+							<label for="agy-executable-path" style="display: block; font-size: 11px; margin-bottom: 3px;">Executable path (leave empty to auto-detect)</label>
+							<input type="text" id="agy-executable-path" placeholder="e.g. ~/.gemini/bin/agy.exe" style="width: 100%; padding: 5px 8px; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px;" onchange="updateAgySetting('agy.executablePath', this.value)">
+						</div>
+						<div style="margin-bottom: 8px;">
+							<label for="agy-permission-mode" style="display: block; font-size: 11px; margin-bottom: 3px;">Permission mode</label>
+							<select id="agy-permission-mode" style="width: 100%; padding: 5px 8px; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px;" onchange="updateAgySetting('agy.permissionMode', this.value)">
+								<option value="skip">Auto-approve all tools (--dangerously-skip-permissions)</option>
+								<option value="settings">Follow ~/.gemini/antigravity-cli/settings.json rules (--mode accept-edits)</option>
+							</select>
+						</div>
+						<div style="margin-bottom: 8px;">
+							<label style="font-size: 11px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+								<input type="checkbox" id="agy-suppress-flash" onchange="updateAgySetting('agy.suppressAutoUpdateFlash', this.checked)">
+								Suppress Windows console flash from agy auto-update
+							</label>
+						</div>
+						<div style="margin-bottom: 4px;">
+							<label style="font-size: 11px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+								<input type="checkbox" id="agy-share-skills-settings" onchange="updateAgySetting('agy.shareClaudeSkills', this.checked)">
+								Share Claude Code skills with Antigravity
+							</label>
+						</div>
+						<div style="margin-bottom: 4px;">
+							<label style="font-size: 11px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+								<input type="checkbox" id="agy-share-mcp" onchange="updateAgySetting('agy.sharePluginMcp', this.checked)">
+								Share plugin MCP servers with Antigravity
+							</label>
+							<p id="agy-share-mcp-hint" style="font-size: 11px; color: var(--vscode-descriptionForeground); margin: 2px 0 0 22px;"></p>
+						</div>
+						<div style="margin-bottom: 4px;">
+							<label style="font-size: 11px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+								<input type="checkbox" id="agy-share-memory" onchange="updateAgySetting('agy.shareClaudeMemory', this.checked)">
+								Share Claude Code project memory (MEMORY.md) with Antigravity
+							</label>
+						</div>
+						<div style="margin-bottom: 6px;">
+							<label style="font-size: 11px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;">
+								<input type="checkbox" id="agy-auto-agents-md" onchange="updateAgySetting('agy.autoManageAgentsMd', this.checked)">
+								Auto-manage Antigravity runtime rules (AGENTS.md / GEMINI.md)
+							</label>
+						</div>
+						<p style="font-size: 11px; color: var(--vscode-descriptionForeground); margin: 0 0 8px 0;">
+							💡 Skills &amp; MCP switches edit <code>~/.gemini/config/</code> (also read by terminal <code>agy</code> and Antigravity IDE; MCP keys stay out of disk). Project memory sharing injects your workspace's Claude <code>MEMORY.md</code> hot index without modifying global config, and auto-managed runtime rules use <code>GEMINI.md</code> whenever <code>CLAUDE.md</code> imports <code>@AGENTS.md</code>.
+						</p>
+						<button type="button" class="btn outlined" onclick="refreshAgyModels()" style="font-size: 11px; padding: 3px 10px;">Re-detect</button>
+					</div>
 				</div>
 
 				<h3 style="margin-top: 24px; margin-bottom: 16px; font-size: 14px; font-weight: 600;">API Configuration</h3>
@@ -642,10 +700,15 @@ export function getBodyContent(): string {
 					<button class="tools-close-btn" onclick="hideModelModal()">✕</button>
 				</div>
 			</div>
-			<div class="model-explanatory-text">
+			<div class="engine-switch" id="engineSwitch" role="tablist">
+				<button type="button" class="engine-tab on" id="engineTabClaude" role="tab" onclick="requestEngine('claude')">Claude Code</button>
+				<button type="button" class="engine-tab" id="engineTabAgy" role="tab" onclick="requestEngine('agy')">✦ Antigravity</button>
+			</div>
+			<div class="engine-status" id="engineStatus"></div>
+			<div class="model-explanatory-text" id="modelExplanatoryText">
 				This overrides your default model setting for this conversation only.
 			</div>
-			<div class="tools-list">
+			<div class="tools-list" id="claudeModelList">
 				<div class="tool-item" data-model="claude-fable-5-2" onclick="selectModel('claude-fable-5-2')">
 					<input type="radio" name="model" id="model-fable-5-2" value="claude-fable-5-2">
 					<label for="model-fable-5-2">
@@ -800,6 +863,7 @@ export function getBodyContent(): string {
 					</label>
 				</div>
 			</div>
+			<div class="tools-list" id="agyModelList" style="display: none;"></div>
 			<div class="model-picker-footer" id="modelPickerFooter"></div>
 		</div>
 

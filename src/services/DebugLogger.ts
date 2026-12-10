@@ -18,8 +18,28 @@ export class DebugLogger {
     private enabled: boolean = false;
     private writeTimer: NodeJS.Timeout | null = null;
     private pendingWrite: boolean = false;
+    // Output panel channel ("Claude Code ChatUI"). Created lazily on first log while
+    // enabled: extension-host console.log is not reliably shown in the Debug Console
+    // (observed on Cursor 3.33 / VS Code 1.147), and this channel also gives users
+    // a way to read the log without opening debug_log.txt.
+    private outputChannel: vscode.OutputChannel | null = null;
 
     private constructor() {}
+
+    private getOutputChannel(): vscode.OutputChannel | null {
+        if (!this.enabled) {
+            return null;
+        }
+        if (!this.outputChannel) {
+            try {
+                this.outputChannel = vscode.window.createOutputChannel('Claude Code ChatUI');
+            } catch {
+                // Not running inside an extension host (e.g. standalone probe scripts)
+                return null;
+            }
+        }
+        return this.outputChannel;
+    }
 
     /**
      * Get singleton instance
@@ -126,6 +146,19 @@ export class DebugLogger {
             console.log(`[${tag}] ${message}`, data);
         } else {
             console.log(`[${tag}] ${message}`);
+        }
+
+        // Mirror the same lines to the Output panel channel
+        const channel = this.getOutputChannel();
+        if (channel) {
+            channel.appendLine(header);
+            if (data !== undefined) {
+                // Re-use the formatted lines just pushed to the buffer (between header and the trailing blank line)
+                const dataLines = this.logBuffer.slice(this.logBuffer.lastIndexOf(header) + 1, -1);
+                for (const line of dataLines) {
+                    channel.appendLine(line);
+                }
+            }
         }
 
         // Delayed file write (avoid frequent IO)
@@ -263,6 +296,8 @@ export class DebugLogger {
         if (this.writeTimer) {
             clearTimeout(this.writeTimer);
         }
+        this.outputChannel?.dispose();
+        this.outputChannel = null;
         DebugLogger.instance = null;
     }
 }

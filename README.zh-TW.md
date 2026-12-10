@@ -38,6 +38,9 @@
 
 | 版本 | 日期 | 亮點 |
 |------|------|------|
+| **v5.0.4** | 2026-12-10 | **Claude ↔ Antigravity 跨底座共享專案記憶（`MEMORY.md`）與防卡死規則分層（`AGENTS.md` / `GEMINI.md`）**：外掛原生零相依橋接工作區 `~/.claude/projects/<project>/memory/`（首輪自動熱注入精簡 `MEMORY.md` 並對既有 `.agents/hooks.json` 去重，託管規則區塊提供冷檢索與雙向回寫協議）；冪等維護 Windows PowerShell 5.1 防吞引號/禁內聯 heredoc 與強制 `NotificationTimeoutSeconds` 鐵律，遇到 `CLAUDE.md` 引入 `@AGENTS.md` 或已有 `GEMINI.md` 時自動落盤至 `GEMINI.md` 防串味；設定面板新增對應開關並同步修正 `[SYSTEM INFO]` 橫幅 |
+| **v5.0.3** | 2026-12-08 | **修復 Antigravity 自動壓縮上下文**：依 `contextWindowTokens`（預設 400K）注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，並將 `agy` 的 `checkpoint` 事件翻譯為「已自動壓縮」分隔線；修復 `agy` 回傳 `result.error` 時靜默空白、手動 Compact 遺失引擎狀態/未清停放會話以及終端 `/` 斜線指令呼叫失敗 |
+| **v5.0.2** | 2026-12-06 | **Antigravity 引擎**：聊天可切到 Google 的 `agy` CLI（Gemini 4 Neon/Carbon/Hydrogen，以及走 Antigravity 額度的 Claude Opus 5.5 / Sonnet 5.5），獨立的 Model Config、藍色額度圓圈、History 的 `AGY` 徽章；可選把 Claude Code 的 skill 和外掛 MCP 共享給 Antigravity（金鑰不落盤）；Antigravity 環境提示（PowerShell 5.1、每輪新行程）；偵錯日誌新增 "Claude Code ChatUI" 輸出通道；從 History 開啟舊會話會還原 session id；切換引擎不清屏，對方那段對話會隨下一則訊息交接過去 |
 | **v4.2.0** | 2026-11-24 | 新增 **Fable 5.2**（$8/$40，需 CLI 2.1.321+）、**Sonnet 5.5**、**Haiku 5.5**；5h 圓圈左邊新增 **Week 週額度圓圈**；已驗證的 Ultra 帳號沒有 5 小時限制，5h 圓圈會自動隱藏；Max 模式和增強子代理改用 Sonnet 5.5，子代理可選 Opus 5.5，內建 Explore/Plan 子代理也會使用所選模型 |
 | **v4.1.8** | 2026-09-25 | **模型設定**：可隱藏模型、按模型設定 effort（Auto/Low/Med/High/xHigh/Max），設了 `CLAUDE_CODE_EFFORT_LEVEL` 也能生效；5h 額度圓圈顯示重置時間；加回 Opus 5、Opus 4.7；新增 Codex 開關（`codex exec`），取代已失效的 Codex MCP 範本，請刪除舊的 `codex-official`；MCP 設定不再寫入明文金鑰；清理暫存 MCP 目錄；還原檢查點可復原 |
 | **v4.1.7** | 2026-09-25 | 新增 Opus 5.5 模型（1M 上下文）；**修復 Windows 上附加系統提示詞從未送達模型**（v4.1.5 起的執行約束和 MCP 說明一直遺失）；新模型恢復 Todo 清單並加入任務清單提示；識別 CLI 新工具圖示（PowerShell、LSP、Monitor、Workflow、Task 系列）；消除 DEP0190 警告；Sonnet 5 價格改為 $2/$10 |

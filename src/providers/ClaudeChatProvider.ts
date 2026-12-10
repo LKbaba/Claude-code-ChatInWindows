@@ -3,16 +3,23 @@ import * as fs from 'fs';
 import * as cp from 'child_process';
 import * as path from 'path';
 import { loadUIHtml } from '../ui-loader';
-import { resolveNpmPrefix, updateClaudeMdWithPlatformInfo } from '../utils/utils';
+import { resolveNpmPrefix, updateClaudeMdWithPlatformInfo, updateAgentsMdWithPlatformInfo } from '../utils/utils';
 import { FileOperationsManager } from '../managers/FileOperationsManager';
 import { ConfigurationManagerFacade } from '../managers/config/ConfigurationManagerFacade';
 import { CustomCommandsManager } from '../managers/CustomCommandsManager';
 import { ClaudeChatViewProvider } from './ClaudeChatViewProvider';
 import { BackupManager, RestorePreview } from '../managers/BackupManager';
 import { ModelPreferencesManager } from '../managers/ModelPreferencesManager';
-import { ConversationManager } from '../managers/ConversationManager';
+import { ConversationManager, EngineHandoffState } from '../managers/ConversationManager';
 import { WindowsCompatibility } from '../managers/WindowsCompatibility';
 import { ClaudeProcessService } from '../services/ClaudeProcessService';
+import { AgyProcessService } from '../services/AgyProcessService';
+import { AgyModelCatalog } from '../services/AgyModelCatalog';
+import { AgyUsageService, AgyUsageRefreshReason } from '../services/AgyUsageService';
+import { resolveAgyExecutable, resetAgyExecutableCache, describeAgyNotFound } from '../services/AgyCli';
+import { syncClaudeSkillsToAgy } from '../services/AgySkillsBridge';
+import { syncPluginMcpToAgy, AgyMcpSyncResult } from '../services/AgyMcpBridge';
+import { buildSharedMemoryPromptPrefix, resolveClaudeProjectMemoryDir } from '../services/AgyMemoryBridge';
 import { MessageProcessor } from '../services/MessageProcessor';
 import { OperationTracker } from '../managers/OperationTracker';
 import { UndoRedoManager } from '../managers/UndoRedoManager';
@@ -21,7 +28,7 @@ import { expandVariables } from '../utils/configUtils';
 import { StatisticsCache, StatisticsEntry } from '../services/StatisticsCache';
 import { StatsWorkerPool } from '../services/StatsWorkerPool';
 import { RawStatsEntry } from '../services/statsWorker';
-import { VALID_MODELS, ValidModel, MODEL_DISPLAY_NAMES, normalizeModelId } from '../utils/constants';
+import { VALID_MODELS, ValidModel, MODEL_DISPLAY_NAMES, normalizeModelId, RateLimitWindowState, ChatEngine, isAgyEffortSupported } from '../utils/constants';
 import { PluginManager } from '../services/PluginManager';
 import { SkillManager } from '../services/SkillManager';
 import { HooksConfigManager } from '../services/HooksConfigManager';
@@ -36,13 +43,7 @@ interface ComputeModeSettings {
 	subagentModel?: string;          // Subagent model when enhancement is enabled (defaults to Sonnet 5.5)
 }
 
-// Last known usage of one subscription limit window (5-hour or weekly, from CLI rate_limit_event)
-interface RateLimitWindowState {
-	utilization: number;            // 0-1 share of the window's limit already used
-	status: string;                 // allowed | allowed_warning | rejected
-	resetsAt?: number;              // Unix seconds; past it the webview shows 0%
-	updatedAt: number;              // ms timestamp of the event
-}
+// RateLimitWindowState is imported from '../utils/constants'
 
 // Max mode pins background tasks (ANTHROPIC_DEFAULT_HAIKU_MODEL) to this model (requires CLI >= 2.1.284)
 const MAX_MODE_MODEL = 'claude-sonnet-5-5';
@@ -68,15 +69,26 @@ export class ClaudeChatProvider {
 	private _conversationId: string | undefined;  // Main conversation ID that persists across sessions
 	private _treeProvider: ClaudeChatViewProvider | undefined;
 	private _selectedModel: string = 'claude-sonnet-4-6'; // Default to Sonnet 4.6
+	private _activeEngine: ChatEngine = 'claude';
+	private _agySelectedModel: string = 'gemini-4-neon';
+	// One chat window, one native CLI session per engine. The inactive engine's session id is
+	// parked here; _handoffCursor[engine] = conversation index that engine's session has seen.
+	private _parkedSessionIds: Partial<Record<ChatEngine, string>> = {};
+	private _handoffCursor: Partial<Record<ChatEngine, number>> = {};
+	private static readonly HANDOFF_MAX_CHARS = 40_000;
 	private _npmPrefixPromise: Promise<string | undefined>;
 	private _fileOperationsManager: FileOperationsManager;
 	private _configurationManager: ConfigurationManagerFacade;
 	private _customCommandsManager: CustomCommandsManager;
 	private _backupManager: BackupManager;
 	private _modelPreferences: ModelPreferencesManager;
+	private _agyModelPreferences: ModelPreferencesManager;
 	private _conversationManager: ConversationManager;
 	private _windowsCompatibility: WindowsCompatibility;
 	private _processService: ClaudeProcessService;
+	private _agyProcessService: AgyProcessService;
+	private _agyModelCatalog: AgyModelCatalog;
+	private _agyUsageService: AgyUsageService;
 	private _messageProcessor: MessageProcessor;
 	private _operationTracker: OperationTracker;
 	private _undoRedoManager: UndoRedoManager;
@@ -190,6 +202,13 @@ export class ClaudeChatProvider {
 		this._customCommandsManager = new CustomCommandsManager(this._context);
 		this._backupManager = new BackupManager(this._context);
 		this._modelPreferences = new ModelPreferencesManager(this._context.globalState);
+		this._agyModelCatalog = new AgyModelCatalog(this._context.globalState);
+		this._agyUsageService = new AgyUsageService(this._context.globalState);
+		this._agyModelPreferences = new ModelPreferencesManager(this._context.globalState, {
+			keyPrefix: 'agy',
+			getModels: () => this._agyModelCatalog.getModels(),
+			isEffortSupported: (id, level) => isAgyEffortSupported(this._agyModelCatalog.getModels(), id, level)
+		});
 		this._conversationManager = new ConversationManager(this._context);
 		this._windowsCompatibility = new WindowsCompatibility(this._npmPrefixPromise, this._configurationManager);
 		
@@ -204,6 +223,7 @@ export class ClaudeChatProvider {
 			this._configurationManager,
 			this._conversationManager
 		);
+		this._agyProcessService = new AgyProcessService(this._windowsCompatibility);
 		
 		const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
 		this._messageProcessor = new MessageProcessor(
@@ -251,6 +271,49 @@ export class ClaudeChatProvider {
 			this._context.workspaceState.update('claude.selectedModel', 'default');
 		}
 
+		// Load saved engine & Antigravity model preference
+		const savedEngine = this._context.workspaceState.get<string>('chatui.activeEngine', 'claude');
+		this._activeEngine = savedEngine === 'agy' ? 'agy' : 'claude';
+		this._agySelectedModel = this._context.workspaceState.get<string>('agy.selectedModel', 'gemini-4-neon');
+
+		// Invalidate cached agy path when user updates executablePath setting.
+		// Registered on the extension context, NOT on _disposables: dispose() empties
+		// _disposables every time the chat panel closes (Cursor also recreates the panel
+		// right after activation), while this provider instance lives on for the whole
+		// session. Keeping the listener here would silently stop it after the first close.
+		this._context.subscriptions.push(
+			vscode.workspace.onDidChangeConfiguration(e => {
+				if (e.affectsConfiguration('claudeCodeChatUI.agy.executablePath')) {
+					resetAgyExecutableCache();
+					this._sendEngineState();
+				}
+				if (e.affectsConfiguration('claudeCodeChatUI.agy.shareClaudeSkills')) {
+					this._syncAgySkills();
+				}
+				if (e.affectsConfiguration('claudeCodeChatUI.agy.sharePluginMcp')
+					|| e.affectsConfiguration('claudeCodeChatUI.mcp.servers')
+					|| e.affectsConfiguration('claudeCodeChatUI.mcp.enabled')) {
+					void this._syncAgyMcp();
+					if (this._activeEngine === 'agy') {
+						void this._syncAgentsMd();
+					}
+				}
+				if (e.affectsConfiguration('claudeCodeChatUI.agy.autoManageAgentsMd')
+					|| e.affectsConfiguration('claudeCodeChatUI.agy.shareClaudeMemory')
+					|| e.affectsConfiguration('claudeCodeChatUI.windows.gitBashPath')) {
+					if (this._activeEngine === 'agy') {
+						void this._syncAgentsMd();
+					}
+				}
+			})
+		);
+
+		// Keep the agy skills / MCP manifests current whenever a panel opens in Antigravity mode
+		if (this._activeEngine === 'agy') {
+			this._syncAgySkills();
+			void this._syncAgyMcp();
+		}
+
 		// Restore compute mode state
 		this._restoreComputeModeState();
 
@@ -296,12 +359,14 @@ export class ClaudeChatProvider {
 		// Ensure backup repository is initialized
 		await this._backupManager.initializeBackupRepo();
 		
-		// Update CLAUDE.md file (add platform environment info and MCP usage guide)
+		// Update workspace rules file (CLAUDE.md for Claude Code, AGENTS.md for Antigravity)
 		const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-		if (workspaceFolder) {
+		if (workspaceFolder && this._activeEngine === 'claude') {
 			// Get currently enabled MCP servers
 			const mcpStatus = this._configurationManager.getMcpStatus();
 			await updateClaudeMdWithPlatformInfo(workspaceFolder, mcpStatus.servers);
+		} else if (workspaceFolder && this._activeEngine === 'agy') {
+			await this._syncAgentsMd(workspaceFolder);
 		}
 
 		this._panel = vscode.window.createWebviewPanel(
@@ -439,19 +504,31 @@ export class ClaudeChatProvider {
 					case 'pasteImage':
 						await this._handlePasteImage(message.imageData, message.mimeType);
 						return;
+					case 'setEngine':
+						await this._setEngine(message.engine);
+						return;
+					case 'refreshAgyModels':
+						resetAgyExecutableCache();
+						await this._agyModelCatalog.refresh(true);
+						this._sendModelConfig();
+						this._sendEngineState();
+						return;
+					case 'refreshAgyUsage':
+						await this._refreshAgyUsage('manual');
+						return;
 					case 'selectModel':
 						this._setSelectedModel(message.model);
 						return;
 					case 'setModelEffort':
-						await this._modelPreferences.setEffort(String(message.model), String(message.level));
+						await this._currentModelPreferences().setEffort(String(message.model), String(message.level));
 						this._sendModelConfig();
 						return;
 					case 'setModelHidden':
-						await this._modelPreferences.setHidden(String(message.model), !!message.hidden, this._selectedModel);
+						await this._currentModelPreferences().setHidden(String(message.model), !!message.hidden, this._currentModel());
 						this._sendModelConfig();
 						return;
 					case 'resetModelConfig':
-						await this._modelPreferences.reset();
+						await this._currentModelPreferences().reset();
 						this._sendModelConfig();
 						return;
 					case 'getModelConfig':
@@ -588,6 +665,10 @@ export class ClaudeChatProvider {
 			// Send operation history after ready
 			this._sendOperationHistory();
 
+			// Send active engine state before model config & selection so the webview
+			// knows whether to render Claude or Antigravity on the very first frame
+			this._sendEngineState();
+
 			// Send per-model effort / visibility before the model, so the model button
 			// label already knows the effort level when it is rendered
 			this._sendModelConfig();
@@ -595,7 +676,7 @@ export class ClaudeChatProvider {
 			// Send current model to webview
 			this._panel?.webview.postMessage({
 				type: 'modelSelected',
-				model: this._selectedModel
+				model: this._currentModel()
 			});
 
 			// Send extension version
@@ -613,6 +694,16 @@ export class ClaudeChatProvider {
 
 			// Last known 5-hour / weekly usage (shared across windows, survives restarts)
 			this._sendRateLimits();
+			if (this._activeEngine === 'agy') {
+				this._sendAgyRateLimits();
+				void this._refreshAgyUsage('panel');
+				void this._agyModelCatalog.refresh().then(() => {
+					if (this._activeEngine === 'agy') {
+						this._sendModelConfig();
+						this._sendEngineState();
+					}
+				});
+			}
 
 		}, 100);
 	}
@@ -685,14 +776,244 @@ export class ClaudeChatProvider {
 		this._panel?.webview.postMessage({ type: messageType, data: state });
 	}
 
+	private _isAnyProcessRunning(): boolean {
+		return this._processService.isProcessRunning() || this._agyProcessService.isProcessRunning();
+	}
+
+	private _currentModel(): string {
+		return this._activeEngine === 'agy' ? this._agySelectedModel : this._selectedModel;
+	}
+
+	private _currentModelPreferences(): ModelPreferencesManager {
+		return this._activeEngine === 'agy' ? this._agyModelPreferences : this._modelPreferences;
+	}
+
 	/**
 	 * Push per-model effort levels and hidden models to the webview (model picker + Config panel)
 	 */
 	private _sendModelConfig(): void {
 		const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+		const snapshot = this._currentModelPreferences().getSnapshot(workspaceRoot);
+		const catalog = this._activeEngine === 'agy' ? this._agyModelCatalog.getCached() : undefined;
 		this._panel?.webview.postMessage({
 			type: 'modelConfig',
-			data: this._modelPreferences.getSnapshot(workspaceRoot)
+			data: {
+				...snapshot,
+				engine: this._activeEngine,
+				...(catalog ? {
+					catalog: {
+						source: catalog.source,
+						agyVersion: catalog.agyVersion,
+						authRequired: catalog.authRequired === true
+					}
+				} : {})
+			}
+		});
+	}
+
+	/**
+	 * Push the active engine and Antigravity availability metadata to the webview.
+	 */
+	private _sendEngineState(): void {
+		const exe = resolveAgyExecutable();
+		const cached = this._agyModelCatalog.getCached();
+		this._panel?.webview.postMessage({
+			type: 'engineChanged',
+			data: {
+				engine: this._activeEngine,
+				model: this._currentModel(),
+				agy: {
+					available: !!exe,
+					path: exe?.path || '',
+					version: cached.agyVersion || '',
+					authRequired: cached.authRequired === true
+				}
+			}
+		});
+	}
+
+	/**
+	 * Switch active engine between Claude Code and Antigravity.
+	 * Rejects while a turn is running; auto-saves and starts a new session when non-empty.
+	 */
+	private async _setEngine(requestedEngine: unknown): Promise<void> {
+		const engine: ChatEngine | null = requestedEngine === 'claude' || requestedEngine === 'agy'
+			? requestedEngine
+			: null;
+		if (!engine) {
+			return;
+		}
+		if (engine === this._activeEngine) {
+			this._sendEngineState();
+			return;
+		}
+		if (this._isAnyProcessRunning()) {
+			const msg = 'Wait for the current reply to finish or press Stop before switching engines.';
+			this._panel?.webview.postMessage({ type: 'error', data: `⚠️ ${msg}` });
+			return;
+		}
+
+		const hadMessages = this._conversationManager.currentConversation.length > 0;
+
+		// Keep the chat: park this engine's native session and pick up the target's (if any).
+		// The target engine is caught up via a transcript hand-off on the next message.
+		const previousEngine = this._activeEngine;
+		if (this._currentSessionId) {
+			this._parkedSessionIds[previousEngine] = this._currentSessionId;
+		} else {
+			delete this._parkedSessionIds[previousEngine];
+		}
+		this._currentSessionId = this._parkedSessionIds[engine];
+		const resumesExisting = !!this._currentSessionId;
+		debugLog('ClaudeChatProvider', 'Engine switched, chat kept', {
+			from: previousEngine,
+			to: engine,
+			resumesExisting,
+			pendingHandoffFrom: this._handoffCursor[engine] ?? 0,
+			messages: this._conversationManager.currentConversation.length
+		});
+
+		this._activeEngine = engine;
+		await this._context.workspaceState.update('chatui.activeEngine', engine);
+		// Context ring belongs to the previous engine's session; show "unknown" until the next turn
+		this._panel?.webview.postMessage({ type: 'contextReset' });
+
+		this._sendEngineState();
+		this._sendModelConfig();
+		this._panel?.webview.postMessage({
+			type: 'modelSelected',
+			model: this._currentModel()
+		});
+
+		if (hadMessages) {
+			const label = engine === 'agy' ? 'Antigravity' : 'Claude Code';
+			const otherLabel = engine === 'agy' ? 'Claude Code' : 'Antigravity';
+			// Toggling back and forth without sending anything should leave one notice, not a stack
+			const isSwitchNotice = (m: { messageType: string; data: any }) =>
+				m.messageType === 'system' && typeof m.data === 'string' && /^Switched (back )?to /.test(m.data);
+			if (this._conversationManager.removeLastMessageIf(isSwitchNotice)) {
+				this._panel?.webview.postMessage({ type: 'removeLastSystemNotice' });
+				// Cursors must not point past the (now shorter) conversation
+				const len = this._conversationManager.currentConversation.length;
+				for (const key of Object.keys(this._handoffCursor) as ChatEngine[]) {
+					if ((this._handoffCursor[key] ?? 0) > len) {
+						this._handoffCursor[key] = len;
+					}
+				}
+			}
+			const pendingCount = this._conversationManager.currentConversation.length - (this._handoffCursor[engine] ?? 0);
+			this._sendAndSaveMessage({
+				type: 'system',
+				data: resumesExisting
+					? `Switched back to ${label} · same chat, its session continues${pendingCount > 0 ? ` (the ${otherLabel} exchange is handed over with your next message)` : ''}`
+					: `Switched to ${label} · same chat continues (the ${otherLabel} history is handed over with your next message)`
+			});
+			void this._saveCurrentConversation();
+		}
+
+		if (engine === 'agy') {
+			void this._syncAgentsMd();
+			this._syncAgySkills();
+			void this._syncAgyMcp();
+			this._sendAgyRateLimits();
+			void this._refreshAgyUsage('panel');
+			void this._agyModelCatalog.refresh().then(() => {
+				if (this._activeEngine === 'agy') {
+					this._sendModelConfig();
+					this._sendEngineState();
+				}
+			});
+		} else {
+			this._sendRateLimits();
+		}
+	}
+
+	/**
+	 * Applies the `agy.shareClaudeSkills` switch to ~/.gemini/config/skills.json and
+	 * tells the Skills modal what is currently exposed. The bridge is idempotent and
+	 * leaves agy config untouched when the switch is off and nothing of ours is there.
+	 */
+	private _syncAgySkills(): void {
+		const enabled = vscode.workspace.getConfiguration('claudeCodeChatUI').get<boolean>('agy.shareClaudeSkills', false);
+		const result = syncClaudeSkillsToAgy(enabled);
+		this._panel?.webview.postMessage({ type: 'agySkillsShareState', data: result });
+		if (result.error) {
+			vscode.window.showWarningMessage(`Antigravity skills config not updated: ${result.error}`);
+		}
+	}
+
+	/**
+	 * Applies the `agy.sharePluginMcp` switch to ~/.gemini/config/mcp_config.json.
+	 * Reuses McpConfigManager.buildMcpConfig() for the server mapping (Windows npx
+	 * wrapper, arg normalisation, secret placeholders) and immediately removes the
+	 * Claude temp file it writes. Secrets never reach the agy file: they come back in
+	 * `spawnEnv` and are given only to this turn's agy process (MCP children inherit it).
+	 */
+	private async _syncAgyMcp(): Promise<AgyMcpSyncResult> {
+		const enabled = vscode.workspace.getConfiguration('claudeCodeChatUI').get<boolean>('agy.sharePluginMcp', false);
+		let result: AgyMcpSyncResult;
+		if (!enabled) {
+			result = syncPluginMcpToAgy(false);
+		} else {
+			try {
+				const built = await this._configurationManager.buildMcpConfig();
+				this._configurationManager.removeMcpConfigDir(built.configPath);
+				result = syncPluginMcpToAgy(true, {
+					servers: built.config?.mcpServers ?? {},
+					secretEnv: built.secretEnv
+				});
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				debugError('ClaudeChatProvider', 'Failed to build MCP config for agy', error);
+				result = { enabled, names: [], skipped: [], spawnEnv: {}, error: message };
+			}
+		}
+		this._panel?.webview.postMessage({
+			type: 'agyMcpShareState',
+			data: { enabled: result.enabled, names: result.names, skipped: result.skipped, error: result.error }
+		});
+		if (result.error) {
+			vscode.window.showWarningMessage(`Antigravity MCP config not updated: ${result.error}`);
+		}
+		return result;
+	}
+
+	/**
+	 * Creates or refreshes the managed Antigravity runtime rules block in workspace
+	 * `AGENTS.md` (or `GEMINI.md` when `GEMINI.md` exists or `CLAUDE.md` imports `@AGENTS.md`).
+	 * Idempotent and controlled by `claudeCodeChatUI.agy.autoManageAgentsMd`.
+	 */
+	private async _syncAgentsMd(workspaceFolder?: vscode.WorkspaceFolder): Promise<void> {
+		const folder = workspaceFolder ?? vscode.workspace.workspaceFolders?.[0];
+		if (!folder) {
+			return;
+		}
+		const config = vscode.workspace.getConfiguration('claudeCodeChatUI', folder.uri);
+		const mcpStatus = this._configurationManager.getMcpStatus();
+		const sharePluginMcp = config.get<boolean>('agy.sharePluginMcp', false);
+		const shareClaudeMemory = config.get<boolean>('agy.shareClaudeMemory', true);
+		const memoryLocation = shareClaudeMemory
+			? resolveClaudeProjectMemoryDir(folder.uri.fsPath)
+			: undefined;
+
+		await updateAgentsMdWithPlatformInfo(folder, {
+			gitBashPath: this._windowsCompatibility.findGitBashPath(),
+			mcpServers: mcpStatus.servers,
+			sharePluginMcp,
+			sharedMemoryDir: memoryLocation?.memoryDir,
+			sharedMemoryTopicCount: memoryLocation?.topicCount
+		});
+	}
+
+	private async _refreshAgyUsage(reason: AgyUsageRefreshReason): Promise<void> {
+		await this._agyUsageService.refresh(reason);
+		this._sendAgyRateLimits();
+	}
+
+	private _sendAgyRateLimits(): void {
+		this._panel?.webview.postMessage({
+			type: 'rateLimitAgy',
+			data: this._agyUsageService.getCached() ?? null
 		});
 	}
 
@@ -722,7 +1043,7 @@ export class ClaudeChatProvider {
 	 * - Both modes only affect the current message, not the entire conversation
 	 */
 	private async _sendMessageToClaude(message: string, planMode?: boolean, thinkingMode?: boolean, languageMode?: boolean, selectedLanguage?: string, onlyCommunicate?: boolean, internalRetry?: boolean) {
-		if (this._processService.isProcessRunning()) {
+		if (this._isAnyProcessRunning()) {
 			// DEBUG: console.log("A request is already in progress. Please wait.");
 			
 			// Send feedback to user that a request is already in progress
@@ -752,11 +1073,24 @@ export class ClaudeChatProvider {
 
 		if (isFirstMessage) {
 			// Inject platform environment information (Windows/Mac)
-			platformEnvironmentInfo = this._windowsCompatibility.getEnvironmentInfo();
+			platformEnvironmentInfo = this._windowsCompatibility.getEnvironmentInfo(this._activeEngine);
 
-			// Update or create CLAUDE.md with platform info
-			const mcpStatus = this._configurationManager.getMcpStatus();
-			await updateClaudeMdWithPlatformInfo(workspaceFolder, mcpStatus.servers);
+			// Update or create workspace rules file for the active engine
+			if (this._activeEngine === 'claude') {
+				const mcpStatus = this._configurationManager.getMcpStatus();
+				await updateClaudeMdWithPlatformInfo(workspaceFolder, mcpStatus.servers);
+			} else if (this._activeEngine === 'agy') {
+				await this._syncAgentsMd(workspaceFolder);
+				if (workspaceFolder) {
+					const agyConfig = vscode.workspace.getConfiguration('claudeCodeChatUI', workspaceFolder.uri);
+					if (agyConfig.get<boolean>('agy.shareClaudeMemory', true)) {
+						const sharedMemory = buildSharedMemoryPromptPrefix(workspaceFolder.uri.fsPath);
+						if (sharedMemory.prefix) {
+							platformEnvironmentInfo += sharedMemory.prefix;
+						}
+					}
+				}
+			}
 		}
 		
 		// Ensure conversationId is set before processing
@@ -770,7 +1104,7 @@ export class ClaudeChatProvider {
 		// platformEnvironmentInfo is added exactly once after the mode prefixes
 		// (it used to be repeated when Thinking Mode was on).
 		let actualMessage = message;
-		if (planMode) {
+		if (planMode && this._activeEngine === 'claude') {
 			// Plan First mode: guide Claude to use EnterPlanMode tool to enter planning mode
 			// New prompt explicitly instructs tool usage, not just a message prefix
 			actualMessage = 'ENTER PLAN MODE: Use the EnterPlanMode tool to enter planning mode. Create a detailed implementation plan and wait for my explicit approval before making any changes. Do not implement anything until I confirm by selecting \'Yes\' in the ExitPlanMode dialog. This planning requirement applies ONLY to this current message.\n\n' + message;
@@ -801,6 +1135,18 @@ export class ClaudeChatProvider {
 					thinkingPrompt = 'THINK';
 			}
 			actualMessage = thinkingPrompt + thinkingMessage + actualMessage;
+		}
+		// Cross-engine hand-off: what the other engine did in this chat since this engine's last turn
+		if (!this._isCompactMode && !internalRetry) {
+			const engineHandoff = this._buildEngineHandoff();
+			if (engineHandoff) {
+				actualMessage = engineHandoff + '\n\n' + actualMessage;
+				debugLog('ClaudeChatProvider', 'Prepended engine hand-off', {
+					engine: this._activeEngine,
+					fromIndex: this._handoffCursor[this._activeEngine] ?? 0,
+					chars: engineHandoff.length
+				});
+			}
 		}
 		actualMessage = platformEnvironmentInfo + actualMessage;
 		
@@ -906,6 +1252,8 @@ export class ClaudeChatProvider {
 		// Track the latest updateTotals data so we can send a single 💰 bubble on process close
 		// (A single CLI process can emit multiple type:"result" events when background agents are used)
 		let lastUpdateTotalsData: any = null;
+		// Engine cannot change while a process runs, so this is the engine that owns the whole turn
+		const turnEngine = this._activeEngine;
 
 		// Prepare callbacks for process service
 		const callbacks = {
@@ -1001,7 +1349,8 @@ export class ClaudeChatProvider {
 									totalCost: message.data.totalCost,
 									totalTokensInput: message.data.totalTokensInput,
 									totalTokensOutput: message.data.totalTokensOutput,
-									requestCount: message.data.requestCount
+									requestCount: message.data.requestCount,
+									engine: message.data.engine
 									// Excludes currentCost, currentDuration, currentTokensInput, currentTokensOutput
 								}
 							};
@@ -1059,17 +1408,22 @@ export class ClaudeChatProvider {
 						summary: summaryMessage
 					});
 
-					// Also save to conversation history
+					// Also save to conversation history with the producing engine so replay colors match
 					this._conversationManager.addMessage({
 						timestamp: new Date().toISOString(),
 						messageType: 'output',
-						data: summaryMessage
+						data: summaryMessage,
+						engine: turnEngine
 					});
+					this._handoffCursor[turnEngine] = this._conversationManager.currentConversation.length;
 					void this._conversationManager.saveCurrentConversation(
 						this._currentSessionId || Date.now().toString(),
 						this._totalCost,
 						this._totalTokensInput,
-						this._totalTokensOutput
+						this._totalTokensOutput,
+						this._activeEngine,
+						this._currentModel(),
+						this._engineHandoffState()
 					);
 
 					// Clear buffer
@@ -1077,7 +1431,17 @@ export class ClaudeChatProvider {
 
 					// Reset compact mode flag
 					this._isCompactMode = false;
+				} else if (this._isCompactMode) {
+					// Compaction produced no summary (e.g. CLI error or stopped): always reset flag
+					// and dismiss the compacting banner so future turns are not swallowed.
+					debugLog('ClaudeChatProvider', 'Compact mode ended without summary; resetting state');
+					this._compactSummaryBuffer = '';
+					this._isCompactMode = false;
+					this._panel?.webview.postMessage({ type: 'compactingEnd' });
 				}
+
+				// Everything saved so far is now part of this engine's native session
+				this._handoffCursor[turnEngine] = this._conversationManager.currentConversation.length;
 
 				this._panel?.webview.postMessage({ type: 'setProcessing', data: false });
 
@@ -1090,9 +1454,9 @@ export class ClaudeChatProvider {
 					});
 				}
 
-				// Clean up Claude CLI temp files after process ends
+				// Clean up Claude CLI temp files after process ends (Claude engine only)
 				const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-				if (workspacePath) {
+				if (this._activeEngine === 'claude' && workspacePath) {
 					ClaudeProcessService.cleanupTempFiles(workspacePath);
 				}
 
@@ -1101,7 +1465,7 @@ export class ClaudeChatProvider {
 				// text, the API ended the turn and the tool never executed.
 				// Newer CLIs (2.1.158+) detect and retry this internally; CLI
 				// 2.1.85 does not, so we nudge the session ourselves (capped).
-				if (!wasCompactMode && code === 0) {
+				if (this._activeEngine === 'claude' && !wasCompactMode && code === 0) {
 					if (this._messageProcessor.consumeLeakedToolCall()
 						&& this._currentSessionId
 						&& this._toolCallLeakRetryCount < ClaudeChatProvider.MAX_TOOL_CALL_LEAK_RETRIES) {
@@ -1125,6 +1489,15 @@ export class ClaudeChatProvider {
 					}
 				}
 
+				// Refresh Antigravity subscription quota after a turn finishes
+				if (this._activeEngine === 'agy' && !wasCompactMode) {
+					setTimeout(() => {
+						if (!this._agyProcessService.isProcessRunning()) {
+							void this._refreshAgyUsage('turn-end');
+						}
+					}, 1000);
+				}
+
 				if (code !== 0) {
 					// Error handling is done through onError callback
 				}
@@ -1133,13 +1506,34 @@ export class ClaudeChatProvider {
 
 		// Provide model + configured window for context-window computation
 		// (model is re-calibrated from the CLI init message later)
+		const contextWindowTokens = this._configurationManager.getContextWindowTokens();
 		this._messageProcessor.setSessionContext(
-			this._selectedModel,
-			this._configurationManager.getContextWindowTokens()
+			this._currentModel(),
+			contextWindowTokens
 		);
 
 		try {
-			await this._processService.startProcess(processOptions, callbacks);
+			if (this._activeEngine === 'agy') {
+				this._messageProcessor.setEngine('agy');
+				const permSetting = vscode.workspace.getConfiguration('claudeCodeChatUI').get<string>('agy.permissionMode', 'skip');
+				const permissionMode: 'skip' | 'settings' = permSetting === 'settings' ? 'settings' : 'skip';
+				// Refresh the shared MCP list every turn: secrets live only in this process env
+				const mcpShare = await this._syncAgyMcp();
+				await this._agyProcessService.startProcess({
+					message: actualMessage,
+					cwd,
+					sessionId: this._currentSessionId,
+					model: this._agySelectedModel,
+					effort: this._agyModelPreferences.getEffectiveEffort(this._agySelectedModel),
+					planMode: !!planMode,
+					permissionMode,
+					contextWindowTokens,
+					extraEnv: mcpShare.spawnEnv
+				}, callbacks);
+			} else {
+				this._messageProcessor.setEngine('claude');
+				await this._processService.startProcess(processOptions, callbacks);
+			}
 		} catch (error: any) {
 			this._panel?.webview.postMessage({ type: 'setProcessing', data: false });
 			
@@ -1159,6 +1553,8 @@ export class ClaudeChatProvider {
 		// Clear current session and conversation ID
 		this._currentSessionId = undefined;
 		this._conversationId = undefined;
+		this._parkedSessionIds = {};
+		this._handoffCursor = {};
 
 		// Clear conversation
 		this._conversationManager.clearCurrentConversation();
@@ -1440,11 +1836,22 @@ export class ClaudeChatProvider {
 		this._conversationManager.addMessage({
 			timestamp: new Date().toISOString(),
 			messageType: message.type,
-			data: message.data
+			data: message.data,
+			engine: this._activeEngine
 		});
 
 		// Persist conversation
 		void this._saveCurrentConversation();
+	}
+
+	private _engineHandoffState(): EngineHandoffState {
+		const sessionIds: Partial<Record<ChatEngine, string>> = { ...this._parkedSessionIds };
+		if (this._currentSessionId) {
+			sessionIds[this._activeEngine] = this._currentSessionId;
+		} else {
+			delete sessionIds[this._activeEngine];
+		}
+		return { sessionIds, handoffCursor: { ...this._handoffCursor } };
 	}
 
 	private async _saveCurrentConversation(): Promise<void> {
@@ -1452,10 +1859,93 @@ export class ClaudeChatProvider {
 			this._currentSessionId,
 			this._totalCost,
 			this._totalTokensInput,
-			this._totalTokensOutput
+			this._totalTokensOutput,
+			this._activeEngine,
+			this._currentModel(),
+			this._engineHandoffState()
 		);
 		// Refresh tree view
 		this._treeProvider?.refresh();
+	}
+
+	/**
+	 * Transcript of what happened in this chat since the active engine's session last saw it
+	 * (typically the exchange with the other engine). Undefined when there is nothing new.
+	 * User and assistant text verbatim, tool calls as one-liners; capped at HANDOFF_MAX_CHARS
+	 * keeping the most recent part. The workspace files are shared state, so no file contents.
+	 */
+	private _buildEngineHandoff(): string | undefined {
+		const engine = this._activeEngine;
+		const messages = this._conversationManager.currentConversation;
+		const from = Math.min(this._handoffCursor[engine] ?? 0, messages.length);
+		if (from >= messages.length) {
+			return undefined;
+		}
+
+		const clip = (text: string, max: number): string => {
+			const oneLine = text.replace(/\s+/g, ' ').trim();
+			return oneLine.length > max ? oneLine.slice(0, max) + '…' : oneLine;
+		};
+		const describeToolInput = (input: any): string => {
+			if (!input || typeof input !== 'object') {
+				return '';
+			}
+			const key = ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt']
+				.find(k => typeof input[k] === 'string' && input[k].trim());
+			return key ? clip(String(input[key]), 160) : clip(JSON.stringify(input), 160);
+		};
+
+		const lines: string[] = [];
+		let hasDialogue = false;
+		for (const m of messages.slice(from)) {
+			switch (m.messageType) {
+				case 'userInput':
+					if (typeof m.data === 'string' && m.data.trim()) {
+						lines.push(`User: ${m.data.trim()}`);
+						hasDialogue = true;
+					}
+					break;
+				case 'output':
+					if (typeof m.data === 'string' && m.data.trim()) {
+						lines.push(`Assistant: ${m.data.trim()}`);
+						hasDialogue = true;
+					}
+					break;
+				case 'toolUse': {
+					const d = m.data || {};
+					lines.push(`[Tool ${d.toolName || 'unknown'}: ${describeToolInput(d.rawInput)}]`);
+					break;
+				}
+				case 'toolResult': {
+					const d = m.data || {};
+					if (d.hidden) {
+						break;
+					}
+					const content = typeof d.content === 'string' ? d.content : JSON.stringify(d.content ?? '');
+					lines.push(`  → ${d.isError ? 'ERROR: ' : ''}${clip(content, 300)}`);
+					break;
+				}
+				default:
+					// thinking, system, error, updateTokens, sessionInfo, showRestoreOption, ... are not part of the hand-off
+					break;
+			}
+		}
+		if (!hasDialogue) {
+			return undefined;
+		}
+
+		let body = lines.join('\n');
+		let omittedNote = '';
+		if (body.length > ClaudeChatProvider.HANDOFF_MAX_CHARS) {
+			body = body.slice(-ClaudeChatProvider.HANDOFF_MAX_CHARS);
+			body = body.slice(body.indexOf('\n') + 1);
+			omittedNote = '(earlier part of the exchange omitted for length)\n';
+		}
+		const otherLabel = engine === 'agy' ? 'Claude Code' : 'Antigravity';
+		return `[Context hand-off: this chat is shared between Claude Code and Antigravity in one window. ` +
+			`The exchange below happened with ${otherLabel} since your last turn (or before your first one). ` +
+			`The workspace files already reflect it — do not redo that work, continue from here.]\n` +
+			`${omittedNote}${body}\n[End of hand-off]`;
 	}
 
 	public setTreeProvider(treeProvider: ClaudeChatViewProvider): void {
@@ -2192,36 +2682,38 @@ export class ClaudeChatProvider {
 
 
 	private async _stopClaudeProcess(): Promise<void> {
-		// DEBUG: console.log('Stop request received');
-		
-		if (this._processService.isProcessRunning()) {
-			// DEBUG: console.log('Terminating Claude process...');
-			
+		const stoppingAgy = this._agyProcessService.isProcessRunning();
+		const stoppingClaude = this._processService.isProcessRunning();
+
+		if (stoppingClaude || stoppingAgy) {
 			try {
-				await this._processService.stopProcess();
-				
+				if (stoppingClaude) {
+					await this._processService.stopProcess();
+				}
+				if (stoppingAgy) {
+					await this._agyProcessService.stopProcess();
+				}
+
 				// Update UI state
 				this._panel?.webview.postMessage({
 					type: 'setProcessing',
 					data: false
 				});
-				
+
 				this._panel?.webview.postMessage({
 					type: 'clearLoading'
 				});
-				
+
 				// Send stop confirmation message directly to UI and save
 				this._sendAndSaveMessage({
 					type: 'error',
-					data: '⏹️ Claude code was stopped.'
+					data: stoppingAgy && !stoppingClaude
+						? '⏹️ Antigravity was stopped.'
+						: '⏹️ Claude code was stopped.'
 				});
-				
-				// DEBUG: console.log('Claude process termination completed');
 			} catch (error) {
-				debugError('ClaudeChatProvider', 'Error stopping Claude process', error);
+				debugError('ClaudeChatProvider', 'Error stopping active CLI process', error);
 			}
-		} else {
-			// DEBUG: console.log('No Claude process running to stop');
 		}
 	}
 
@@ -2230,6 +2722,51 @@ export class ClaudeChatProvider {
 		const conversationData = await this._conversationManager.loadConversationHistory(filename);
 		if (!conversationData) {return;}
 
+		// Restore sessionId / conversationId so follow-up messages resume this exact session
+		this._currentSessionId = conversationData.sessionId || undefined;
+		this._conversationId = conversationData.sessionId || undefined;
+		if (this._conversationId) {
+			this._operationTracker.setCurrentSession(this._conversationId);
+		}
+
+		// Restore the conversation's engine and model so UI badges and next-turn routing match
+		const restoredEngine: ChatEngine = conversationData.engine === 'agy' ? 'agy' : 'claude';
+		if (restoredEngine !== this._activeEngine) {
+			this._activeEngine = restoredEngine;
+			await this._context.workspaceState.update('chatui.activeEngine', restoredEngine);
+		}
+
+		// Restore the other engine's parked session and the hand-off cursors (v5.0.1+ files).
+		// Older files were single-engine: that engine's session has seen the whole chat.
+		this._parkedSessionIds = {};
+		this._handoffCursor = {};
+		const engineState = conversationData.engineState;
+		if (engineState && typeof engineState === 'object') {
+			for (const [eng, sid] of Object.entries(engineState.sessionIds || {})) {
+				if ((eng === 'claude' || eng === 'agy') && eng !== restoredEngine && typeof sid === 'string' && sid) {
+					this._parkedSessionIds[eng] = sid;
+				}
+			}
+			for (const [eng, idx] of Object.entries(engineState.handoffCursor || {})) {
+				if ((eng === 'claude' || eng === 'agy') && typeof idx === 'number' && idx >= 0) {
+					this._handoffCursor[eng] = Math.min(idx, conversationData.messages.length);
+				}
+			}
+		} else {
+			this._handoffCursor[restoredEngine] = conversationData.messages.length;
+		}
+		if (conversationData.model) {
+			if (restoredEngine === 'agy') {
+				if (this._agyModelCatalog.findModel(conversationData.model)) {
+					this._agySelectedModel = conversationData.model;
+					await this._context.workspaceState.update('agy.selectedModel', conversationData.model);
+				}
+			} else if (VALID_MODELS.includes(conversationData.model as ValidModel)) {
+				this._selectedModel = conversationData.model;
+				await this._context.workspaceState.update('claude.selectedModel', conversationData.model);
+			}
+		}
+
 		// Update current state from loaded conversation
 		this._totalCost = conversationData.totalCost || 0;
 		this._totalTokensInput = conversationData.totalTokens?.input || 0;
@@ -2237,10 +2774,23 @@ export class ClaudeChatProvider {
 
 		// Reset message processor and update its state
 		this._messageProcessor.reset();
-		// Note: MessageProcessor state will be automatically updated when messages are processed
+		this._messageProcessor.setEngine(restoredEngine);
 
 		// Clear UI messages first, then send all messages to recreate the conversation
 		setTimeout(() => {
+			// Push engine & model state before replaying bubbles so speaker headers match
+			this._sendEngineState();
+			this._sendModelConfig();
+			this._panel?.webview.postMessage({
+				type: 'modelSelected',
+				model: this._currentModel()
+			});
+			if (restoredEngine === 'agy') {
+				this._sendAgyRateLimits();
+			} else {
+				this._sendRateLimits();
+			}
+
 			// Clear existing messages
 			this._panel?.webview.postMessage({
 				type: 'sessionCleared'
@@ -2251,7 +2801,18 @@ export class ClaudeChatProvider {
 				for (const message of this._conversationManager.currentConversation) {
 					this._panel?.webview.postMessage({
 						type: message.messageType,
-						data: message.data
+						data: message.data,
+						// Lets replayed bubbles keep their own engine colour in a mixed chat
+						...(message.engine ? { engine: message.engine } : {})
+					});
+				}
+
+				if (this._currentSessionId) {
+					this._panel?.webview.postMessage({
+						type: 'sessionInfo',
+						data: {
+							sessionId: this._currentSessionId
+						}
 					});
 				}
 
@@ -2262,7 +2823,8 @@ export class ClaudeChatProvider {
 						totalCost: this._totalCost,
 						totalTokensInput: this._totalTokensInput,
 						totalTokensOutput: this._totalTokensOutput,
-						requestCount: this._requestCount
+						requestCount: this._requestCount,
+						engine: restoredEngine
 					}
 				});
 
@@ -2279,10 +2841,23 @@ export class ClaudeChatProvider {
 		return await loadUIHtml();
 	}
 
+	private _attachAgySettings(settings: { [key: string]: any }): void {
+		const folderUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+		const config = vscode.workspace.getConfiguration('claudeCodeChatUI', folderUri);
+		settings['agy.executablePath'] = config.get<string>('agy.executablePath', '');
+		settings['agy.permissionMode'] = config.get<string>('agy.permissionMode', 'skip');
+		settings['agy.suppressAutoUpdateFlash'] = config.get<boolean>('agy.suppressAutoUpdateFlash', true);
+		settings['agy.shareClaudeSkills'] = config.get<boolean>('agy.shareClaudeSkills', false);
+		settings['agy.sharePluginMcp'] = config.get<boolean>('agy.sharePluginMcp', false);
+		settings['agy.shareClaudeMemory'] = config.get<boolean>('agy.shareClaudeMemory', true);
+		settings['agy.autoManageAgentsMd'] = config.get<boolean>('agy.autoManageAgentsMd', true);
+	}
+
 	private _sendCurrentSettings(): void {
 		// Fetch API key from SecretStorage asynchronously, then send all settings to UI
 		secretService.getAnthropicApiKey().then(apiKey => {
 			const settings = this._configurationManager.getCurrentSettings();
+			this._attachAgySettings(settings);
 			if (apiKey) {
 				settings['api.key'] = apiKey;
 			}
@@ -2295,6 +2870,7 @@ export class ClaudeChatProvider {
 			debugError('ClaudeChatProvider', 'Failed to read API key for settings display', error);
 			// Fall back to sending settings without the key
 			const settings = this._configurationManager.getCurrentSettings();
+			this._attachAgySettings(settings);
 			this._panel?.webview.postMessage({
 				type: 'settingsData',
 				data: settings
@@ -2847,6 +3423,10 @@ export class ClaudeChatProvider {
 	 * This method returns skills from cache or loads them if not cached
 	 */
 	private async _getInstalledSkills(): Promise<void> {
+		// Opening the Skills modal in Antigravity mode also refreshes the share state shown there
+		if (this._activeEngine === 'agy') {
+			this._syncAgySkills();
+		}
 		try {
 			const skillManager = SkillManager.getInstance();
 			// Get workspace path for loading project-level skills
@@ -3526,6 +4106,22 @@ export class ClaudeChatProvider {
 	}
 
 	private _setSelectedModel(model: string): void {
+		if (this._activeEngine === 'agy') {
+			const found = this._agyModelCatalog.findModel(model);
+			if (!found) {
+				// Only ids from the catalog (or the fallback list) may be persisted
+				debugLog('ClaudeChatProvider', 'Ignoring unknown agy model id', { model });
+				return;
+			}
+			const modelId = found.id;
+			this._agySelectedModel = modelId;
+			this._context.workspaceState.update('agy.selectedModel', modelId);
+			const displayName = found.label;
+			const quotaLabel = found.group === 'claude_gpt' ? 'Claude/GPT Ultra quota' : 'Gemini Ultra quota';
+			vscode.window.showInformationMessage(`Antigravity model switched to: ${displayName} (${quotaLabel})`);
+			return;
+		}
+
 		// Validate model name to prevent issues
 		if (VALID_MODELS.includes(model as ValidModel)) {
 			this._selectedModel = model;
@@ -3746,7 +4342,47 @@ export class ClaudeChatProvider {
 
 	private async _executeSlashCommand(command: string): Promise<void> {
 		try {
-			debugLog('ClaudeChatProvider', `Executing slash command: /${command}`);
+			debugLog('ClaudeChatProvider', `Executing slash command: /${command}`, { engine: this._activeEngine });
+
+			if (this._activeEngine === 'agy') {
+				const exe = resolveAgyExecutable();
+				if (!exe) {
+					this._sendAndSaveMessage({
+						type: 'error',
+						data: describeAgyNotFound()
+					});
+					return;
+				}
+				this._sendAndSaveMessage({
+					type: 'output',
+					data: `⚡ Executing \`/${command}\` in Antigravity terminal...\n\nPlease check the terminal window for output.`
+				});
+				const shellArgs: string[] = [];
+				if (this._currentSessionId) {
+					shellArgs.push('--conversation', this._currentSessionId);
+				}
+				shellArgs.push('-i', `/${command}`);
+				// Launch agy directly as the terminal shell when it is a real binary so
+				// Windows PowerShell/cmd/Git Bash quoting differences cannot break the call.
+				const isCmdShim = /\.(cmd|bat)$/i.test(exe.path);
+				const terminal = isCmdShim
+					? vscode.window.createTerminal(`Antigravity /${command}`)
+					: vscode.window.createTerminal({
+						name: `Antigravity /${command}`,
+						shellPath: exe.path,
+						shellArgs
+					});
+				if (isCmdShim) {
+					terminal.sendText(`"${exe.path}" ${shellArgs.map(a => `"${a}"`).join(' ')}`);
+				}
+				terminal.show();
+				debugLog('ClaudeChatProvider', `Launched Antigravity terminal for /${command}`, {
+					path: exe.path,
+					args: shellArgs,
+					isCmdShim
+				});
+				return;
+			}
 
 			// Show prompt message in chat window (using output type for bordered style)
 			this._sendAndSaveMessage({
@@ -3765,7 +4401,7 @@ export class ClaudeChatProvider {
 			debugError('ClaudeChatProvider', 'Failed to execute slash command', error);
 			this._sendAndSaveMessage({
 				type: 'error',
-				data: `❌ Failed to execute command: ${error.message}\n\nPlease ensure Claude CLI is properly installed and available in PATH.`
+				data: `❌ Failed to execute command: ${error.message}\n\nPlease ensure the CLI is properly installed and available.`
 			});
 		}
 	}
@@ -3928,6 +4564,14 @@ export class ClaudeChatProvider {
 				}
 			}
 
+			// Guard against agy's 192 KB single-USER_INPUT tail truncation so the
+			// closing instruction and most recent turns are never cut off.
+			const AGY_COMPACT_MAX_CHARS = 150_000;
+			if (this._activeEngine === 'agy' && conversationText.length > AGY_COMPACT_MAX_CHARS) {
+				conversationText = '[Earlier conversation omitted to stay within Antigravity single-message limit]\n\n'
+					+ conversationText.slice(-AGY_COMPACT_MAX_CHARS);
+			}
+
 			// Construct compact prompt (English prompt)
 			const compactPrompt = `Please summarize the following conversation within 500 words. Focus on:
 1. The main topics discussed
@@ -3941,18 +4585,23 @@ ${conversationText}
 
 Please provide a well-structured summary.`;
 
-			// Save current conversation history (before compaction)
-			const currentSessionId = Date.now().toString();
+			// Save current conversation history (before compaction), preserving engine metadata
+			const currentSessionId = this._currentSessionId || Date.now().toString();
 			await this._conversationManager.saveCurrentConversation(
 				currentSessionId,
 				this._totalCost,
 				this._totalTokensInput,
-				this._totalTokensOutput
+				this._totalTokensOutput,
+				this._activeEngine,
+				this._currentModel(),
+				this._engineHandoffState()
 			);
 
 			// Reset backend state (but don't send sessionCleared message to frontend)
 			this._currentSessionId = undefined;
 			this._conversationId = undefined;
+			this._parkedSessionIds = {};
+			this._handoffCursor = {};
 			this._conversationManager.clearCurrentConversation();
 			this._totalCost = 0;
 			this._totalTokensInput = 0;
@@ -4012,9 +4661,12 @@ Please provide a well-structured summary.`;
 	}
 
 	public dispose() {
-		// Clean up Claude process service to prevent orphan processes
+		// Clean up CLI process services to prevent orphan processes
 		if (this._processService) {
 			this._processService.dispose();
+		}
+		if (this._agyProcessService) {
+			this._agyProcessService.dispose();
 		}
 
 		if (this._panel) {

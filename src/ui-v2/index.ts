@@ -45,6 +45,11 @@ function getStylesWithEnhancements(): string {
       --grad-warning: linear-gradient(135deg, #a16207 0%, #854d0e 100%);
       --grad-error: linear-gradient(135deg, #991b1b 0%, #7f1d1d 100%);
       --grad-info: linear-gradient(135deg, #1e40af 0%, #1e3a8a 100%);
+      /* Antigravity bubbles: single violet hue (maintainer's pick, 2026-12-06). Deliberately far from
+         Claude's green and from the user bubble's blue bar; the old flat #1e88e5 was hard to spot. */
+      --grad-agy: linear-gradient(135deg, #a78bfa 0%, #7c3aed 100%);
+      --grad-agy-bar: linear-gradient(180deg, #b388ff 0%, #7c4dff 100%);
+      --color-agy-border: rgba(167, 139, 250, 0.35);
 
       /* Tool gradients */
       --grad-tool: linear-gradient(135deg, #5b21b6 0%, #4c1d95 100%);
@@ -201,7 +206,22 @@ function getStylesWithEnhancements(): string {
       color: white;
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
     }
-    
+
+    /* Antigravity engine bubbles: Gemini spectrum instead of green (border, left bar, label, icon) */
+    .message.claude.agy {
+      border-color: var(--color-agy-border);
+    }
+
+    .message.claude.agy::before {
+      background: var(--grad-agy-bar);
+      width: 5px;
+    }
+
+    .message.claude.agy .message-label,
+    .message.claude.agy .message-icon.claude {
+      background: var(--grad-agy);
+    }
+
     .message.error .message-label {
       background: var(--grad-error);
       color: white;
@@ -3396,6 +3416,11 @@ function getStylesOld(): string {
         font-weight: 700;
     }
 
+    /* Antigravity turns: same figure, Gemini violet (estimated list price) */
+    .stats-cost-value.agy {
+        color: #b388ff;
+    }
+
     /* Statistics Panel Styles */
     .stats-panel {
         position: fixed;
@@ -3788,6 +3813,119 @@ function getStylesOld(): string {
     .manage-btn:hover {
         background-color: var(--vscode-button-hoverBackground);
         border-color: var(--vscode-focusBorder);
+    }
+
+    /* Antigravity (agy) dual-engine UI */
+    .engine-switch {
+        display: flex;
+        gap: 4px;
+        margin: 8px 16px 0;
+        padding: 3px;
+        border-radius: 8px;
+        background: var(--vscode-input-background);
+    }
+
+    .engine-tab {
+        flex: 1;
+        border: 0;
+        background: transparent;
+        color: var(--vscode-descriptionForeground);
+        padding: 6px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 500;
+        transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .engine-tab.on {
+        background: var(--vscode-button-background);
+        color: var(--vscode-button-foreground);
+    }
+
+    #engineTabAgy.on {
+        background: #42A5F5;
+        color: #ffffff;
+    }
+
+    .engine-status {
+        font-size: 11px;
+        margin: 6px 16px 0;
+        color: var(--vscode-descriptionForeground);
+    }
+
+    .engine-status a {
+        color: #42A5F5;
+        cursor: pointer;
+        text-decoration: underline;
+    }
+
+    .model-group-label {
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        padding: 8px 16px 2px;
+        color: var(--vscode-descriptionForeground);
+        opacity: 0.7;
+    }
+
+    .engine-badge {
+        color: #42A5F5;
+        margin-right: 2px;
+    }
+
+    body.engine-agy .claude-only {
+        display: none !important;
+    }
+
+    .agy-only {
+        display: none;
+    }
+
+    body.engine-agy .agy-only {
+        display: flex;
+    }
+
+    .skills-share-row {
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--vscode-panel-border);
+        cursor: pointer;
+    }
+
+    .skills-share-hint {
+        margin-left: auto;
+        color: #42A5F5;
+        font-size: 11px;
+    }
+
+    .stats-quota {
+        color: #42A5F5;
+        font-weight: 600;
+    }
+
+    .history-badge-agy {
+        display: inline-block;
+        font-size: 9px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(66, 165, 245, 0.18);
+        color: #42A5F5;
+        margin-right: 6px;
+        vertical-align: middle;
+        font-weight: 600;
+    }
+
+    .message.message-denied {
+        border-left: 3px solid #EF5350 !important;
+    }
+
+    .agy-settings-subsection {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--vscode-panel-border);
     }
 `;
 }

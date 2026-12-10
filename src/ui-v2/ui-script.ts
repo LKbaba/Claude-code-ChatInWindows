@@ -132,10 +132,16 @@ export const uiScript = `
 			return escapeHtml(jsEscaped);
 		}
 
-		function addMessage(content, type = 'claude') {
+		function addMessage(content, type = 'claude', bubbleEngine) {
+			// bubbleEngine: engine that produced this message (replayed history); live bubbles use the active engine
+			const msgEngine = bubbleEngine === 'agy' || bubbleEngine === 'claude' ? bubbleEngine : activeEngine;
 			const messageDiv = document.createElement('div');
 			messageDiv.className = \`message \${type}\`;
-			
+			// Tag assistant bubbles produced via the Antigravity engine so CSS can recolor them
+			if (type === 'claude' && msgEngine === 'agy') {
+				messageDiv.classList.add('agy');
+			}
+
 			// Add header for main message types (excluding system)
 			if (type === 'user' || type === 'claude' || type === 'error') {
 				const headerDiv = document.createElement('div');
@@ -154,8 +160,15 @@ export const uiScript = `
 						labelDiv.textContent = 'You';
 						break;
 					case 'claude':
-						iconDiv.textContent = '👁️';  // Eye icon for Claude's insight
-						labelDiv.textContent = 'Claude';
+						// Same eye icon for every engine; Antigravity bubbles are told apart by the blue accent (.message.claude.agy)
+						iconDiv.textContent = '👁️';
+						if (msgEngine === 'agy' && !/^claude/i.test(currentModel)) {
+							labelDiv.textContent = 'Gemini';
+						} else if (msgEngine === 'agy') {
+							labelDiv.textContent = 'Claude (AGY)';
+						} else {
+							labelDiv.textContent = 'Claude';
+						}
 						break;
 					case 'error':
 						iconDiv.textContent = '⚠️';
@@ -196,6 +209,7 @@ export const uiScript = `
 			messageDiv.appendChild(contentDiv);
 			messagesDiv.appendChild(messageDiv);
 			scrollToBottom();  // Use smart scroll function
+			return messageDiv;
 		}
 
 
@@ -376,6 +390,7 @@ export const uiScript = `
 			messageDiv.appendChild(contentDiv);
 			messagesDiv.appendChild(messageDiv);
 			scrollToBottom();  // Use smart scroll function
+			return messageDiv;
 		}
 
 		function formatToolInputUI(input) {
@@ -889,6 +904,8 @@ export const uiScript = `
 		let contextLimit = 0; // Indicator denominator from backend = min(configured window, model window); 0 = unknown
 		let rateLimit5h = null; // { utilization, status, resetsAt, updatedAt } from backend; null = never received (e.g. API key login)
 		let rateLimit7d = null; // Same shape, for the weekly (seven_day) limit
+		let rateLimitAgy = null; // { gemini: { fiveHour, sevenDay }, claude_gpt: { fiveHour, sevenDay }, updatedAt }
+		let statusEngine = 'claude';
 		
 		// Tool execution tracking
 		let currentToolExecution = null;
@@ -930,6 +947,7 @@ export const uiScript = `
 				}
 			} else {
 				// When ready, show full info
+				// Both engines show the session cost (Antigravity's is an API-list-price estimate)
 				const costStr = totalCost > 0 ? \`$\${totalCost.toFixed(4)}\` : '$0.00';
 				const totalTokens = totalTokensInput + totalTokensOutput;
 				const tokensStr = totalTokens > 0 ?
@@ -948,16 +966,54 @@ export const uiScript = `
 		// the tooltip still marks the value as unknown until real usage arrives.
 		// "Week ◔" and "5h ◔" rings for the subscription's weekly and 5-hour limits, left of Compact.
 		// Each is an empty string (hidden) until its first rate_limit_event data arrives.
-		function buildRateLimitRingHtml(state, label, title) {
+		// Normalises a rate-limit window for display: past the reset time the window
+		// has started over (0%), a rejected window reads as full (100%).
+		function rateLimitWindowView(state) {
+			const expired = !!(state.resetsAt && Date.now() / 1000 > state.resetsAt);
+			let percent = expired ? 0 : Math.max(0, Math.min(100, Math.round(state.utilization * 100)));
+			const status = expired ? 'allowed' : state.status;
+			if (status === 'rejected') {
+				percent = 100;
+			}
+			return { percent, status, expired };
+		}
+
+		// "Resets at Mon 01:14 (in 3h 3m)" / "Reset at 09:00" / '' when the window has no reset time
+		function describeResetTime(state, view) {
+			if (!state.resetsAt) {
+				return '';
+			}
+			const resetDate = new Date(state.resetsAt * 1000);
+			let resetClock = String(resetDate.getHours()).padStart(2, '0') + ':' + String(resetDate.getMinutes()).padStart(2, '0');
+			// Resets on another day (weekly, or a 5h window crossing midnight) get the weekday
+			if (resetDate.toDateString() !== new Date().toDateString()) {
+				resetClock = resetDate.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + resetClock;
+			}
+			if (view.expired) {
+				return 'Reset at ' + resetClock;
+			}
+			const minutesLeft = Math.max(1, Math.ceil((resetDate.getTime() - Date.now()) / 60000));
+			let leftText;
+			if (minutesLeft < 60) {
+				leftText = minutesLeft + ' min';
+			} else if (minutesLeft < 1440) {
+				leftText = Math.floor(minutesLeft / 60) + 'h ' + (minutesLeft % 60) + 'm';
+			} else {
+				leftText = Math.floor(minutesLeft / 1440) + 'd ' + Math.floor((minutesLeft % 1440) / 60) + 'h';
+			}
+			return 'Resets at ' + resetClock + ' (in ' + leftText + ')';
+		}
+
+		function buildRateLimitRingHtml(state, label, title, options) {
 			if (!state || typeof state.utilization !== 'number') {
 				return '';
 			}
-			// Past the reset time the window has started over
-			const expired = state.resetsAt && Date.now() / 1000 > state.resetsAt;
-			let percent = expired ? 0 : Math.max(0, Math.min(100, Math.round(state.utilization * 100)));
-			const status = expired ? 'allowed' : state.status;
+			const theme = options && options.theme === 'blue' ? 'blue' : 'green';
+			const view = rateLimitWindowView(state);
+			const percent = view.percent;
+			const status = view.status;
 
-			let color = '#66BB6A'; // Green
+			let color = theme === 'blue' ? '#42A5F5' : '#66BB6A'; // Blue (agy) or Green (Claude)
 			if (percent >= 90) {
 				color = '#EF5350'; // Red
 			} else if (percent >= 70) {
@@ -967,43 +1023,35 @@ export const uiScript = `
 				color = '#FFCA28';
 			} else if (status === 'rejected') {
 				color = '#EF5350';
-				percent = 100;
 			}
 
 			const radius = 6;
 			const circumference = 2 * Math.PI * radius;
 			const filled = (circumference * percent / 100).toFixed(2);
+			const trackStroke = theme === 'blue' ? 'rgba(66, 165, 245, 0.22)' : 'rgba(255, 255, 255, 0.15)';
 
-			// Two lines like the Context Window tooltip: usage, then when the window resets
-			let tooltip = title + ': ' + percent + '% used';
-			if (state.resetsAt) {
-				const resetDate = new Date(state.resetsAt * 1000);
-				let resetClock = String(resetDate.getHours()).padStart(2, '0') + ':' + String(resetDate.getMinutes()).padStart(2, '0');
-				// Weekly resets are usually on another day: prefix the weekday
-				if (resetDate.toDateString() !== new Date().toDateString()) {
-					resetClock = resetDate.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + resetClock;
-				}
-				if (expired) {
-					tooltip += '\\nReset at ' + resetClock;
-				} else {
-					const minutesLeft = Math.max(1, Math.ceil((resetDate.getTime() - Date.now()) / 60000));
-					let leftText;
-					if (minutesLeft < 60) {
-						leftText = minutesLeft + ' min';
-					} else if (minutesLeft < 1440) {
-						leftText = Math.floor(minutesLeft / 60) + 'h ' + (minutesLeft % 60) + 'm';
-					} else {
-						leftText = Math.floor(minutesLeft / 1440) + 'd ' + Math.floor((minutesLeft % 1440) / 60) + 'h';
-					}
-					tooltip += '\\nResets at ' + resetClock + ' (in ' + leftText + ')';
+			// Two lines like the Context Window tooltip: usage, then when the window resets.
+			// Antigravity hands in a ready-made multi-group tooltip instead (options.tooltip).
+			let tooltip;
+			if (options && options.tooltip) {
+				tooltip = options.tooltip;
+			} else {
+				tooltip = title + ': ' + percent + '% used';
+				const resetText = describeResetTime(state, view);
+				if (resetText) {
+					tooltip += '\\n' + resetText;
 				}
 			}
+			// Antigravity rings stay clickable (manual refresh) but the tooltip does not advertise it
+
+			const extraStyle = options && options.onclick ? ' cursor: pointer;' : '';
+			const onclickAttr = options && options.onclick ? \` onclick="\${options.onclick}"\` : '';
 
 			return \`
-				<div class="rate-limit-ring" style="display: flex; align-items: center; gap: 5px;" title="\${escapeHtml(tooltip)}">
+				<div class="rate-limit-ring" style="display: flex; align-items: center; gap: 5px;\${extraStyle}"\${onclickAttr} title="\${escapeHtml(tooltip)}">
 					<span class="usage-label" style="color: var(--vscode-descriptionForeground); opacity: 0.8;">\${label}</span>
 					<svg width="14" height="14" viewBox="0 0 16 16" style="transform: rotate(-90deg); display: block;">
-						<circle cx="8" cy="8" r="\${radius}" fill="none" stroke="rgba(255, 255, 255, 0.15)" stroke-width="2.5"></circle>
+						<circle cx="8" cy="8" r="\${radius}" fill="none" stroke="\${trackStroke}" stroke-width="2.5"></circle>
 						<circle cx="8" cy="8" r="\${radius}" fill="none" stroke="\${color}" stroke-width="2.5"
 							stroke-dasharray="\${filled} \${circumference.toFixed(2)}" style="transition: stroke-dasharray 0.3s ease;"></circle>
 					</svg>
@@ -1011,9 +1059,13 @@ export const uiScript = `
 			\`;
 		}
 
+		function refreshAgyUsage() {
+			vscode.postMessage({ type: 'refreshAgyUsage' });
+		}
+
 		// Keep the reset countdown and the post-reset 0% current without new events
 		setInterval(() => {
-			if (rateLimit5h || rateLimit7d) {
+			if (rateLimit5h || rateLimit7d || rateLimitAgy) {
 				updateContextIndicator();
 			}
 		}, 60000);
@@ -1055,11 +1107,41 @@ export const uiScript = `
 			const percentLabel = remainingPercentage !== null ? remainingPercentage + '%' : '100%';
 			const barWidth = remainingPercentage !== null ? remainingPercentage : 100;
 
+			const agyMode = activeEngine === 'agy';
+			// Antigravity quota is per model group (Gemini vs Claude+GPT). The ring shows the
+			// group the current model draws from; the tooltip lists both groups, current one first.
+			const agyGroupKey = /^(claude|gpt)/i.test(currentModel) ? 'claude_gpt' : 'gemini';
+			const agyGroup = agyMode && rateLimitAgy ? rateLimitAgy[agyGroupKey] : null;
+			const buildAgyTooltip = (windowKey, title) => {
+				const order = agyGroupKey === 'claude_gpt' ? ['claude_gpt', 'gemini'] : ['gemini', 'claude_gpt'];
+				let text = 'Antigravity · ' + title + ' per model group';
+				for (const key of order) {
+					const name = key === 'claude_gpt' ? 'Claude/GPT' : 'Gemini';
+					const marker = key === agyGroupKey ? '▸ ' : '· ';
+					const st = rateLimitAgy && rateLimitAgy[key] ? rateLimitAgy[key][windowKey] : null;
+					if (!st || typeof st.utilization !== 'number') {
+						text += '\\n' + marker + name + ': no data yet';
+						continue;
+					}
+					const view = rateLimitWindowView(st);
+					const resetText = describeResetTime(st, view);
+					text += '\\n' + marker + name + ': ' + view.percent + '% used (' + (100 - view.percent) + '% left)'
+						+ (resetText ? ' · ' + resetText : '');
+				}
+				return text + '\\n▸ = group of the current model (shown in the ring)';
+			};
+			const ring7d = agyMode
+				? buildRateLimitRingHtml(agyGroup && agyGroup.sevenDay, 'Week', 'Weekly limit', { theme: 'blue', tooltip: buildAgyTooltip('sevenDay', 'weekly limit'), onclick: 'refreshAgyUsage()' })
+				: buildRateLimitRingHtml(rateLimit7d, 'Week', 'Weekly limit');
+			const ring5h = agyMode
+				? buildRateLimitRingHtml(agyGroup && agyGroup.fiveHour, '5h', '5-hour limit', { theme: 'blue', tooltip: buildAgyTooltip('fiveHour', '5-hour limit'), onclick: 'refreshAgyUsage()' })
+				: buildRateLimitRingHtml(rateLimit5h, '5h', '5-hour limit');
+
 			// Update indicator content
 			indicatorContainer.innerHTML = \`
 				<div class="usage-display" style="display: inline-flex; align-items: center; gap: 12px;">
-					\${buildRateLimitRingHtml(rateLimit7d, 'Week', 'Weekly limit')}
-					\${buildRateLimitRingHtml(rateLimit5h, '5h', '5-hour limit')}
+					\${ring7d}
+					\${ring5h}
 					<div style="display: flex; align-items: center; gap: 6px;">
 						<span class="compact-label" style="color: var(--vscode-descriptionForeground); opacity: 0.8;">Compact</span>
 						<div class="mode-switch" id="compactButton" onclick="compactConversation()" title="Compact context"></div>
@@ -2264,16 +2346,150 @@ export const uiScript = `
 		let currentModel = 'opus'; // Default model
 
 		// Model Config panel state (v4.1.8), filled by the 'modelConfig' message.
-		// modelConfigModels mirrors PICKER_MODELS in constants.ts.
+		// modelConfigModels mirrors PICKER_MODELS (Claude) or AgyModelCatalog (Antigravity).
+		let activeEngine = 'claude';
+		let agyStatus = { available: false, path: '', version: '', authRequired: false };
+		let agyModels = [];
 		let modelConfigModels = [];
 		let modelEffortByModel = {};
 		let modelHiddenList = [];
 		let modelConfigOpen = false;
 
+		function requestEngine(engine) {
+			vscode.postMessage({ type: 'setEngine', engine: engine });
+		}
+
+		function refreshAgyModels() {
+			vscode.postMessage({ type: 'refreshAgyModels' });
+		}
+
+		function updateAgySetting(key, value) {
+			const settings = {};
+			settings[key] = value;
+			vscode.postMessage({ type: 'updateSettings', settings: settings });
+		}
+
+		function updateEnginePlaceholders() {
+			const input = document.getElementById('messageInput');
+			if (input) {
+				input.placeholder = activeEngine === 'agy'
+					? 'Type your message to Antigravity...'
+					: 'Type your message to Claude Code...';
+			}
+			const warn = document.getElementById('betaWarningText');
+			if (warn) {
+				warn.textContent = activeEngine === 'agy'
+					? 'In Beta. All Antigravity tools are allowed. Use at your own risk.'
+					: 'In Beta. All Claude Code tools are allowed. Use at your own risk.';
+			}
+		}
+
+		function updateAgyStatusDisplays() {
+			const modalStatus = document.getElementById('engineStatus');
+			if (modalStatus) {
+				if (activeEngine !== 'agy') {
+					modalStatus.innerHTML = '';
+				} else if (!agyStatus.available) {
+					modalStatus.innerHTML = 'agy CLI not found — <a onclick="refreshAgyModels()">re-detect</a>';
+				} else if (agyStatus.authRequired) {
+					modalStatus.innerHTML = 'Antigravity is not signed in — run "agy" in a terminal, then <a onclick="refreshAgyModels()">re-detect</a>';
+				} else {
+					const verSuffix = agyStatus.version ? ' v' + escapeHtml(agyStatus.version) : '';
+					modalStatus.innerHTML = 'Using Antigravity CLI' + verSuffix;
+				}
+			}
+
+			const settingsStatus = document.getElementById('agy-detect-status');
+			if (settingsStatus) {
+				if (!agyStatus.available) {
+					settingsStatus.textContent = 'Not found — install with: irm https://antigravity.google/cli/install.ps1 | iex';
+				} else if (agyStatus.authRequired) {
+					settingsStatus.textContent = 'Detected but not signed in — run "agy" in a terminal';
+				} else {
+					const verText = agyStatus.version ? ' (v' + agyStatus.version + ')' : '';
+					settingsStatus.textContent = 'Detected: ' + (agyStatus.path || 'agy') + verText;
+				}
+			}
+		}
+
+		function agyModelDescription(info) {
+			if (info.group === 'claude_gpt') {
+				return 'Via agy · uses Claude/GPT Ultra quota';
+			}
+			if (info.id === 'gemini-4-neon') {
+				return 'Fast frontier coding & reasoning · 1M';
+			}
+			if (info.id === 'gemini-4-carbon') {
+				return 'Deep reasoning flagship · 1M';
+			}
+			if (info.id === 'gemini-4-hydrogen') {
+				return 'Lightweight & high-speed · 1M';
+			}
+			return '1M context';
+		}
+
+		function renderAgyModelList() {
+			if (activeEngine !== 'agy') {
+				return;
+			}
+			const container = document.getElementById('agyModelList');
+			if (!container) {
+				return;
+			}
+			const geminiItems = agyModels.filter(function(m) { return m.group !== 'claude_gpt'; });
+			const claudeItems = agyModels.filter(function(m) { return m.group === 'claude_gpt'; });
+
+			function renderItem(info) {
+				const id = info.id;
+				const label = info.label || id;
+				const desc = agyModelDescription(info);
+				const checked = id === currentModel ? ' checked' : '';
+				const radioId = 'model-agy-' + escapeHtml(id);
+				return '<div class="tool-item" data-model="' + escapeHtml(id) + '" onclick="selectModel(\\'' + escapeForOnclick(id) + '\\')">' +
+					'<input type="radio" name="model" id="' + radioId + '" value="' + escapeHtml(id) + '"' + checked + '>' +
+					'<label for="' + radioId + '">' +
+						'<div class="model-title">' + escapeHtml(label) + '</div>' +
+						'<div class="model-description">' + escapeHtml(desc) + '</div>' +
+					'</label>' +
+				'</div>';
+			}
+
+			let html = '';
+			geminiItems.forEach(function(info) { html += renderItem(info); });
+			if (claudeItems.length > 0) {
+				html += '<div class="model-group-label">Claude Models (Google Quota)</div>';
+				claudeItems.forEach(function(info) { html += renderItem(info); });
+			}
+			container.innerHTML = html;
+		}
+
+		function getModelRadioId(model) {
+			if (activeEngine === 'agy') {
+				return 'model-agy-' + model;
+			}
+			if (model === 'claude-fable-5-2') { return 'model-fable-5-2'; }
+			if (model === 'claude-fable-5-1') { return 'model-fable-5-1'; }
+			if (model === 'claude-fable-5') { return 'model-fable-5'; }
+			if (model === 'claude-opus-5-5') { return 'model-opus-5-5'; }
+			if (model === 'claude-opus-5') { return 'model-opus-5'; }
+			if (model === 'claude-opus-4-8') { return 'model-opus-4-8'; }
+			if (model === 'claude-opus-4-7') { return 'model-opus-4-7'; }
+			if (model === 'claude-opus-4-6') { return 'model-opus-4-6'; }
+			if (model === 'claude-opus-4-5-20251101') { return 'model-opus-4-5'; }
+			if (model === 'claude-sonnet-5-5') { return 'model-sonnet-5-5'; }
+			if (model === 'claude-sonnet-5') { return 'model-sonnet-5'; }
+			if (model === 'claude-sonnet-4-6') { return 'model-sonnet-4-6'; }
+			if (model === 'claude-sonnet-4-5-20250929') { return 'model-sonnet-4-5'; }
+			if (model === 'claude-haiku-5-5') { return 'model-haiku-5-5'; }
+			if (model === 'claude-haiku-4-5-20251001') { return 'model-haiku-4-5'; }
+			return 'model-' + model;
+		}
+
 		function showModelSelector() {
 			openModal('modelModal');
+			renderAgyModelList();
 			// Select the current model radio button
-			const radioButton = document.getElementById('model-' + currentModel);
+			const radioButton = document.getElementById(getModelRadioId(currentModel));
 			if (radioButton) {
 				radioButton.checked = true;
 			}
@@ -2795,6 +3011,8 @@ export const uiScript = `
 			// The "In use" lock in the Config panel follows the selected model
 			renderModelPicker();
 			renderModelConfig();
+			// Refresh blue quota ring group immediately when switching Gemini <-> Claude/GPT in agy mode
+			updateContextIndicator();
 
 			// Only send model selection to VS Code extension when not triggered from backend
 			if (!fromBackend) {
@@ -2803,45 +3021,14 @@ export const uiScript = `
 					model: model
 				});
 
-				// Save user preference
-				localStorage.setItem('selectedModel', model);
+				// Save user preference (Claude engine only; agy engine is persisted in workspaceState)
+				if (activeEngine === 'claude') {
+					localStorage.setItem('selectedModel', model);
+				}
 			}
 
 			// If modal is open, update radio button state
-			// Handle long model names with special processing
-			let radioId = 'model-' + model;
-			if (model === 'claude-fable-5-2') {
-				radioId = 'model-fable-5-2';
-			} else if (model === 'claude-fable-5-1') {
-				radioId = 'model-fable-5-1';
-			} else if (model === 'claude-fable-5') {
-				radioId = 'model-fable-5';
-			} else if (model === 'claude-opus-5-5') {
-				radioId = 'model-opus-5-5';
-			} else if (model === 'claude-opus-5') {
-				radioId = 'model-opus-5';
-			} else if (model === 'claude-opus-4-8') {
-				radioId = 'model-opus-4-8';
-			} else if (model === 'claude-opus-4-7') {
-				radioId = 'model-opus-4-7';
-			} else if (model === 'claude-opus-4-6') {
-				radioId = 'model-opus-4-6';
-			} else if (model === 'claude-opus-4-5-20251101') {
-				radioId = 'model-opus-4-5';
-			} else if (model === 'claude-sonnet-5-5') {
-				radioId = 'model-sonnet-5-5';
-			} else if (model === 'claude-sonnet-5') {
-				radioId = 'model-sonnet-5';
-			} else if (model === 'claude-sonnet-4-6') {
-				radioId = 'model-sonnet-4-6';
-			} else if (model === 'claude-sonnet-4-5-20250929') {
-				radioId = 'model-sonnet-4-5';
-			} else if (model === 'claude-haiku-5-5') {
-				radioId = 'model-haiku-5-5';
-			} else if (model === 'claude-haiku-4-5-20251001') {
-				radioId = 'model-haiku-4-5';
-			}
-			const radioButton = document.getElementById(radioId);
+			const radioButton = document.getElementById(getModelRadioId(model));
 			if (radioButton) {
 				radioButton.checked = true;
 			}
@@ -2883,6 +3070,12 @@ export const uiScript = `
 		}
 
 		function isEffortAllowed(info, level) {
+			if (Array.isArray(info.efforts)) {
+				return level === 'auto' || info.efforts.indexOf(level) !== -1;
+			}
+			if (info.efforts === null) {
+				return level === 'auto';
+			}
 			if (info.effort === 'none' || info.effort === 'cli') {
 				return level === 'auto';
 			}
@@ -2891,9 +3084,17 @@ export const uiScript = `
 
 		function updateModelButtonLabel() {
 			const label = document.getElementById('selectedModel');
-			const name = modelDisplayNames[currentModel] || currentModel;
+			let name;
+			let prefix = '';
+			if (activeEngine === 'agy') {
+				const found = agyModels.find(function(m) { return m.id === currentModel; });
+				name = (found && found.label) || currentModel;
+				prefix = '<span class="engine-badge">✦</span> ';
+			} else {
+				name = modelDisplayNames[currentModel] || currentModel;
+			}
 			const level = getModelEffort(currentModel);
-			label.innerHTML = escapeHtml(name) + (level === 'auto'
+			label.innerHTML = prefix + escapeHtml(name) + (level === 'auto'
 				? ''
 				: ' <span class="model-effort-suffix">· ' + escapeHtml(effortLevelLabel(level)) + '</span>');
 		}
@@ -2906,10 +3107,13 @@ export const uiScript = `
 		}
 		window.addEventListener('resize', updateModelPopoverLayout);
 
-		// Hide rows, add effort tags and the "N hidden" footer on the static picker list
+		// Hide rows, add effort tags and the "N hidden" footer on the active picker list
 		function renderModelPicker(flashModel) {
 			const hidden = new Set(modelHiddenList);
-			document.querySelectorAll('#modelModal .tool-item[data-model]').forEach(function(item) {
+			const listSelector = activeEngine === 'agy'
+				? '#agyModelList .tool-item[data-model]'
+				: '#claudeModelList .tool-item[data-model]';
+			document.querySelectorAll(listSelector).forEach(function(item) {
 				const model = item.getAttribute('data-model');
 				// The model in use stays listed even if another window hid it
 				item.classList.toggle('model-hidden', hidden.has(model) && model !== currentModel);
@@ -2933,7 +3137,10 @@ export const uiScript = `
 				}
 			});
 
-			const hiddenCount = document.querySelectorAll('#modelModal .tool-item.model-hidden').length;
+			const hiddenSelector = activeEngine === 'agy'
+				? '#agyModelList .tool-item.model-hidden'
+				: '#claudeModelList .tool-item.model-hidden';
+			const hiddenCount = document.querySelectorAll(hiddenSelector).length;
 			const footer = document.getElementById('modelPickerFooter');
 			if (!hiddenCount) {
 				footer.innerHTML = '';
@@ -2944,6 +3151,9 @@ export const uiScript = `
 		}
 
 		function modelConfigSubLine(info) {
+			if (activeEngine === 'agy') {
+				return info.group === 'claude_gpt' ? 'Via agy · Claude/GPT quota' : 'Via agy · Gemini quota';
+			}
 			if (info.effort === 'none') { return 'No effort support'; }
 			if (info.effort === 'cli') { return 'Follows CLI setting'; }
 			if (info.id === 'opusplan') { return 'Both phases'; }
@@ -2957,7 +3167,7 @@ export const uiScript = `
 			let html = '';
 			modelConfigModels.forEach(function(info) {
 				const model = info.id;
-				const name = modelDisplayNames[model] || model;
+				const name = (activeEngine === 'agy' && info.label) ? info.label : (modelDisplayNames[model] || model);
 				const shown = !hidden.has(model);
 				const lock = model === currentModel ? 'In use' : (model === 'default' ? 'Always shown' : '');
 				html += '<div class="model-cfg-row' + (shown ? '' : ' is-hidden') + '">' +
@@ -2969,14 +3179,16 @@ export const uiScript = `
 					(lock ? '<span class="model-cfg-badge">' + escapeHtml(lock) + '</span>' : '') + '</div>' +
 					'<div class="model-cfg-sub">' + escapeHtml(modelConfigSubLine(info)) + '</div></div>';
 
-				if (info.effort === 'none' || info.effort === 'cli') {
+				if (info.efforts === null) {
+					html += '<div class="model-effort-none">Fixed by model</div>';
+				} else if (info.effort === 'none' || info.effort === 'cli') {
 					html += '<div class="model-effort-none">' + (info.effort === 'none' ? 'Not available' : 'Set with /effort') + '</div>';
 				} else {
 					const current = getModelEffort(model);
 					html += '<div class="model-effort-seg" role="radiogroup" aria-label="Effort for ' + escapeHtml(name) + '">';
 					EFFORT_LEVEL_OPTIONS.forEach(function(opt) {
 						const allowed = isEffortAllowed(info, opt.id);
-						const tip = allowed ? opt.tip : 'Not available on ' + name + ' (runs as High)';
+						const tip = allowed ? opt.tip : (activeEngine === 'agy' ? 'Not available on ' + name : 'Not available on ' + name + ' (runs as High)');
 						html += '<button role="radio" aria-checked="' + (current === opt.id) + '"' +
 							' class="' + (opt.id === 'auto' ? 'auto' : '') + (current === opt.id ? ' on' : '') + '"' +
 							(allowed ? '' : ' disabled') + ' title="' + escapeHtml(tip) + '"' +
@@ -3171,7 +3383,10 @@ export const uiScript = `
 					if (message.data.trim()) {
 						// Escape HTML in Claude output to prevent angle brackets from being treated as tags (e.g., <example> would disappear)
 						const escapedClaudeOutput = escapeHtml(message.data);
-						addMessage(parseSimpleMarkdown(escapedClaudeOutput, imagePathMap), 'claude');
+						const msgEl = addMessage(parseSimpleMarkdown(escapedClaudeOutput, imagePathMap), 'claude', message.engine);
+						if (msgEl && message.data.startsWith('⛔ Antigravity blocked:')) {
+							msgEl.classList.add('message-denied');
+						}
 						// Removed token display per user request
 					}
 					updateStatusWithTotals();
@@ -3307,17 +3522,37 @@ export const uiScript = `
 					
 				case 'error':
 					if (message.data.trim()) {
-						addMessage(message.data, 'error');
+						const errEl = addMessage(message.data, 'error');
+						if (errEl && /not signed in/i.test(message.data)) {
+							const contentBox = errEl.querySelector('.message-content');
+							if (contentBox) {
+								const link = document.createElement('a');
+								link.textContent = 'Re-detect';
+								link.setAttribute('onclick', 'refreshAgyModels()');
+								link.style.cssText = 'display:inline-block;margin-top:6px;color:#42A5F5;cursor:pointer;text-decoration:underline;';
+								contentBox.appendChild(link);
+							}
+						}
 					}
 					updateStatusWithTotals();
 					break;
 					
 				case 'info':
-					if (message.data.trim()) {
+				case 'system':
+					if (typeof message.data === 'string' && message.data.trim()) {
 						addMessage(message.data, 'system');
 					}
 					updateStatusWithTotals();
 					break;
+
+				case 'removeLastSystemNotice': {
+					// Provider collapsed consecutive engine-switch notices; drop the bubble it removed
+					const lastBubble = messagesDiv.lastElementChild;
+					if (lastBubble && lastBubble.classList.contains('message') && lastBubble.classList.contains('system')) {
+						lastBubble.remove();
+					}
+					break;
+				}
 					
 				case 'toolUse':
 					if (typeof message.data === 'object') {
@@ -3403,12 +3638,18 @@ export const uiScript = `
 					totalTokensInput = message.data.totalTokensInput || 0;
 					totalTokensOutput = message.data.totalTokensOutput || 0;
 					requestCount = message.data.requestCount || 0;
+					if (message.data.engine === 'agy' || message.data.engine === 'claude') {
+						statusEngine = message.data.engine;
+					} else {
+						statusEngine = 'claude';
+					}
 					
 					// Update status bar with new totals
 					updateStatusWithTotals();
 					
 					// Show current request info if available
 					if (message.data.currentCost || message.data.currentDuration || message.data.currentTokensInput || message.data.currentTokensOutput) {
+						const isAgyTotals = message.data.engine === 'agy';
 						const currentCostStr = message.data.currentCost ? \`$\${message.data.currentCost.toFixed(4)}\` : '$0.0000';
 						const currentDurationStr = message.data.currentDuration ? \`\${(message.data.currentDuration / 1000).toFixed(1)}s\` : '0.0s';
 						const inputTokens = message.data.currentTokensInput || 0;
@@ -3416,14 +3657,22 @@ export const uiScript = `
 						const totalTokens = inputTokens + outputTokens;
 						
 						// Format similar to the token display but for the request
+						const statsIconHtml = isAgyTotals ? '<span class="stats-icon engine-badge">✦</span>' : '<span class="stats-icon">💰</span>';
+						// Antigravity: same cost figure, blue, estimated from the model's API list price
+						// (the subscription covers it; see AgyPricing). Unknown agy models show the quota label instead.
+						const statsCostHtml = isAgyTotals
+							? (message.data.currentCost
+								? '<span class="stats-cost" title="Estimated at the model\\'s API list price · covered by your Antigravity quota"><span class="stats-cost-value agy">' + currentCostStr + '</span></span>'
+								: '<span class="stats-quota">Ultra</span>')
+							: '<span class="stats-cost"><span class="stats-cost-value">' + currentCostStr + '</span></span>';
 						const tokenHTML = '<div class="request-stats">' +
-							'<span class="stats-icon">💰</span>' +
+							statsIconHtml +
 							'<span class="stats-text">' +
 								'<span class="stats-input">' + inputTokens.toLocaleString() + ' in</span>' +
 								'<span class="stats-separator">→</span>' +
 								'<span class="stats-output">' + outputTokens.toLocaleString() + ' out</span>' +
 								'<span class="stats-total">(' + totalTokens.toLocaleString() + ' total)</span>' +
-								'<span class="stats-cost"><span class="stats-cost-value">' + currentCostStr + '</span></span>' +
+								statsCostHtml +
 								'<span class="stats-duration">' + currentDurationStr + '</span>' +
 							'</span>' +
 						'</div>';
@@ -3508,6 +3757,41 @@ export const uiScript = `
 					updateContextIndicator();
 					break;
 
+				case 'rateLimitAgy':
+					rateLimitAgy = message.data || null;
+					updateContextIndicator();
+					break;
+
+				case 'engineChanged': {
+					const payload = message.data || {};
+					activeEngine = payload.engine === 'agy' ? 'agy' : 'claude';
+					statusEngine = activeEngine;
+					if (payload.agy) {
+						agyStatus = payload.agy;
+					}
+					document.body.classList.toggle('engine-agy', activeEngine === 'agy');
+					const tabClaude = document.getElementById('engineTabClaude');
+					const tabAgy = document.getElementById('engineTabAgy');
+					if (tabClaude) { tabClaude.classList.toggle('on', activeEngine === 'claude'); }
+					if (tabAgy) { tabAgy.classList.toggle('on', activeEngine === 'agy'); }
+					const claudeList = document.getElementById('claudeModelList');
+					const agyList = document.getElementById('agyModelList');
+					if (claudeList) { claudeList.style.display = activeEngine === 'claude' ? '' : 'none'; }
+					if (agyList) { agyList.style.display = activeEngine === 'agy' ? '' : 'none'; }
+					if (payload.model) {
+						currentModel = payload.model;
+					}
+					updateAgyStatusDisplays();
+					updateEnginePlaceholders();
+					renderAgyModelList();
+					updateModelButtonLabel();
+					renderModelPicker();
+					renderModelConfig();
+					updateContextIndicator();
+					updateStatusWithTotals();
+					break;
+				}
+
 				case 'restoreError':
 					clearRestoreProgress();
 					addMessage('❌ ' + message.data, 'error');
@@ -3551,10 +3835,14 @@ export const uiScript = `
 					selectModel(message.model, true);
 					break;
 				case 'modelConfig':
+					if (message.data && message.data.engine === 'agy') {
+						agyModels = message.data.models || [];
+					}
 					modelConfigModels = (message.data && message.data.models) || [];
 					modelEffortByModel = (message.data && message.data.effortByModel) || {};
 					modelHiddenList = (message.data && message.data.hiddenModels) || [];
 					renderEffortEnvNote(message.data && message.data.effortEnvOverride);
+					renderAgyModelList();
 					renderModelConfig();
 					renderModelPicker();
 					updateModelButtonLabel();
@@ -3603,6 +3891,50 @@ export const uiScript = `
 					console.log('[Skills] State changed:', message.skillName, 'enabled:', message.enabled);
 					vscode.postMessage({ type: 'getInstalledSkills' });
 					break;
+				case 'agySkillsShareState': {
+					// Result of the "Share these skills with Antigravity" switch (see AgySkillsBridge)
+					const share = message.data || {};
+					const shareBox = document.getElementById('agy-share-skills');
+					if (shareBox) { shareBox.checked = share.enabled === true && !share.error; }
+					const shareBoxSettings = document.getElementById('agy-share-skills-settings');
+					if (shareBoxSettings) { shareBoxSettings.checked = share.enabled === true && !share.error; }
+					const shareHint = document.getElementById('agy-share-skills-hint');
+					if (shareHint) {
+						if (share.error) {
+							shareHint.textContent = 'Failed: ' + share.error;
+						} else if (share.enabled) {
+							const dirCount = (share.directories || []).length;
+							shareHint.textContent = 'Visible to agy · ' + dirCount + ' director' + (dirCount === 1 ? 'y' : 'ies');
+						} else {
+							shareHint.textContent = '';
+						}
+					}
+					break;
+				}
+				case 'agyMcpShareState': {
+					// Result of the "Share plugin MCP servers with Antigravity" switch (see AgyMcpBridge)
+					const mcpShare = message.data || {};
+					const mcpBox = document.getElementById('agy-share-mcp');
+					if (mcpBox) { mcpBox.checked = mcpShare.enabled === true && !mcpShare.error; }
+					const mcpHint = document.getElementById('agy-share-mcp-hint');
+					if (mcpHint) {
+						if (mcpShare.error) {
+							mcpHint.textContent = 'Failed: ' + mcpShare.error;
+						} else if (mcpShare.enabled) {
+							const names = mcpShare.names || [];
+							let text = names.length > 0
+								? 'Shared: ' + names.join(', ')
+								: 'No enabled MCP servers to share (check Settings → MCP Servers)';
+							if ((mcpShare.skipped || []).length > 0) {
+								text += ' · skipped (name already used in your agy config): ' + mcpShare.skipped.join(', ');
+							}
+							mcpHint.textContent = text;
+						} else {
+							mcpHint.textContent = '';
+						}
+					}
+					break;
+				}
 				// Hooks management messages
 				case 'configuredHooksUpdated':
 					currentHooks = message.hooks || [];
@@ -3690,6 +4022,41 @@ export const uiScript = `
 			}
 
 			if (message.type === 'settingsData') {
+				// Restore Antigravity CLI settings
+				const agyPathInput = document.getElementById('agy-executable-path');
+				if (agyPathInput) {
+					agyPathInput.value = message.data['agy.executablePath'] || '';
+				}
+				const agyPermSelect = document.getElementById('agy-permission-mode');
+				if (agyPermSelect) {
+					agyPermSelect.value = message.data['agy.permissionMode'] === 'settings' ? 'settings' : 'skip';
+				}
+				const agyFlashCheckbox = document.getElementById('agy-suppress-flash');
+				if (agyFlashCheckbox) {
+					agyFlashCheckbox.checked = message.data['agy.suppressAutoUpdateFlash'] !== false;
+				}
+				const agyShareSkills = document.getElementById('agy-share-skills');
+				if (agyShareSkills) {
+					agyShareSkills.checked = message.data['agy.shareClaudeSkills'] === true;
+				}
+				const agyShareSkillsSettings = document.getElementById('agy-share-skills-settings');
+				if (agyShareSkillsSettings) {
+					agyShareSkillsSettings.checked = message.data['agy.shareClaudeSkills'] === true;
+				}
+				const agyShareMcp = document.getElementById('agy-share-mcp');
+				if (agyShareMcp) {
+					agyShareMcp.checked = message.data['agy.sharePluginMcp'] === true;
+				}
+				const agyShareMemory = document.getElementById('agy-share-memory');
+				if (agyShareMemory) {
+					agyShareMemory.checked = message.data['agy.shareClaudeMemory'] !== false;
+				}
+				const agyAutoAgentsMd = document.getElementById('agy-auto-agents-md');
+				if (agyAutoAgentsMd) {
+					agyAutoAgentsMd.checked = message.data['agy.autoManageAgentsMd'] !== false;
+				}
+				updateAgyStatusDisplays();
+
 				// Restore thinking mode settings
 				const savedThinkingMode = message.data['thinking.enabled'] || false;
 				const thinkingIntensity = message.data['thinking.intensity'] || 'think';
@@ -4469,15 +4836,39 @@ export const uiScript = `
 				const date = new Date(conv.startTime).toLocaleDateString();
 				const time = new Date(conv.startTime).toLocaleTimeString();
 
+				const isAgyConv = conv.engine === 'agy';
+				// A chat continued across both engines in one window (v5.0.2 index entries carry an engines list)
+				const isMixedConv = Array.isArray(conv.engines) && conv.engines.length > 1;
+				let metaTail;
+				if (isAgyConv) {
+					const matchedAgy = agyModels.find(function(m) { return m.id === conv.model; });
+					const agyLabel = (matchedAgy && matchedAgy.label) || conv.model || 'Antigravity';
+					metaTail = escapeHtml(agyLabel);
+				} else {
+					metaTail = '$' + (conv.totalCost || 0).toFixed(3);
+				}
+
 				// Use textContent for user message fields to prevent HTML injection
 				// breaking the DOM if messages contain '<', '>' or other HTML characters.
 				item.innerHTML = \`
 					<div class="conversation-title"></div>
-					<div class="conversation-meta">\${date} at \${time} • \${conv.messageCount} messages • $\${conv.totalCost.toFixed(3)}</div>
+					<div class="conversation-meta">\${date} at \${time} • \${conv.messageCount} messages • \${metaTail}</div>
 					<div class="conversation-preview"></div>
 				\`;
-				item.querySelector('.conversation-title').textContent =
-					conv.firstUserMessage.substring(0, 60) + (conv.firstUserMessage.length > 60 ? '...' : '');
+				const titleEl = item.querySelector('.conversation-title');
+				const titleText = conv.firstUserMessage.substring(0, 60) + (conv.firstUserMessage.length > 60 ? '...' : '');
+				if (isAgyConv || isMixedConv) {
+					const badge = document.createElement('span');
+					badge.className = 'history-badge-agy';
+					badge.textContent = isMixedConv ? 'AGY+CC' : 'AGY';
+					badge.title = isMixedConv
+						? 'Used both Antigravity and Claude Code' + (isAgyConv ? ' (last: Antigravity)' : ' (last: Claude Code)')
+						: 'Antigravity';
+					titleEl.appendChild(badge);
+					titleEl.appendChild(document.createTextNode(titleText));
+				} else {
+					titleEl.textContent = titleText;
+				}
 				item.querySelector('.conversation-preview').textContent =
 					'Last: ' + conv.lastUserMessage.substring(0, 80) + (conv.lastUserMessage.length > 80 ? '...' : '');
 

@@ -2,7 +2,7 @@
   "name": "claude-code-chatui",
   "displayName": "Claude Code GUI / ChatUI",
   "description": "Full-featured GUI for Claude Code CLI — Windows (no WSL) & macOS. Third-party API support, MCP plugins, Skills & Hooks system, Undo/Redo, real-time token tracking. Actively maintained.",
-  "version": "4.2.0",
+  "version": "5.0.4",
   "publisher": "lkbaba",
   "author": "lkbaba",
   "repository": {
@@ -163,7 +163,7 @@
           "minimum": 100000,
           "maximum": 1000000,
           "scope": "resource",
-          "markdownDescription": "Effective context window size (tokens) for Claude CLI sessions and the context indicator denominator. Default `400000`. The actual auto-compact point is roughly `value − 33K` (CLI reserves ~20K for the compact summary plus a ~13K buffer). Raising this makes late-session requests more expensive per turn. Hard lower bound `100000`: below the system prompt + first message size the CLI fails with \"Prompt is too long\" instead of compacting. For 200K-window models (e.g. Haiku) the effective window is automatically clamped to the model's limit."
+          "markdownDescription": "Effective context window size (tokens) for Claude CLI (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), Antigravity CLI (`AGY_CLI_AUTO_COMPACT_OVERRIDE`), and the context indicator denominator. Default `400000`. Claude CLI compacts at roughly `value − 33K` (reserving ~20K for the compact summary plus ~13K buffer); Antigravity (`agy`) compacts once context crosses `value`. Raising this makes late-session requests more expensive per turn. Hard lower bound `100000`: below the system prompt + first message size the CLI errors instead of compacting. For 200K-window models (e.g. Haiku) the effective window is automatically clamped to the model's limit."
         },
         "claudeCodeChatUI.thinking.enabled": {
           "type": "boolean",
@@ -347,6 +347,48 @@
           "minimum": 100,
           "maximum": 5000,
           "description": "Maximum number of lines to keep in the debug log file (default: 500)"
+        },
+        "claudeCodeChatUI.agy.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the Antigravity CLI (agy) executable. Leave empty to auto-detect from PATH and default install locations."
+        },
+        "claudeCodeChatUI.agy.permissionMode": {
+          "type": "string",
+          "enum": ["skip", "settings"],
+          "default": "skip",
+          "enumDescriptions": [
+            "Auto-approve all tools (--dangerously-skip-permissions), matching Claude Code ChatUI's default behavior.",
+            "Follow permissions.allow rules in ~/.gemini/antigravity-cli/settings.json (--mode accept-edits)."
+          ],
+          "description": "Permission mode for headless Antigravity (agy) runs when Plan First is off."
+        },
+        "claudeCodeChatUI.agy.suppressAutoUpdateFlash": {
+          "type": "boolean",
+          "default": true,
+          "description": "Windows only: refresh agy auto-update check timestamps before spawning to prevent brief console window flashes."
+        },
+        "claudeCodeChatUI.agy.shareClaudeSkills": {
+          "type": "boolean",
+          "default": false,
+          "description": "Expose Claude Code skills (~/.claude/skills and plugin skills) to the Antigravity CLI by adding an 'inherits' entry to ~/.gemini/config/skills.json. Affects every agy session on this machine, including the terminal and the Antigravity IDE."
+        },
+        "claudeCodeChatUI.agy.sharePluginMcp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Write the plugin's MCP servers (Settings → MCP Servers) into ~/.gemini/config/mcp_config.json so Antigravity can use them. API keys from secure storage are never written to the file; they are passed only to the agy process started by this extension, so the same servers will fail to authenticate when agy is started from a terminal or the Antigravity IDE."
+        },
+        "claudeCodeChatUI.agy.shareClaudeMemory": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Share this workspace's Claude Code auto-memory directory (~/.claude/projects/<project>/memory/) with Antigravity: prepends a bounded hot slice of MEMORY.md on the first turn (skipped if the workspace already defines a SessionStart memory hook in .agents/hooks.json) and includes cold-search and bidirectional write-back instructions in the managed runtime rules block. Does not edit global ~/.gemini/ files."
+        },
+        "claudeCodeChatUI.agy.autoManageAgentsMd": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Automatically create or update a marker-bounded Antigravity runtime rules section in workspace AGENTS.md — or GEMINI.md when GEMINI.md already exists or CLAUDE.md imports @AGENTS.md (preventing Antigravity-only PowerShell 5.1 / timeout rules from leaking into Claude Code). Preserves all user-written content outside the markers."
         }
       }
     }
