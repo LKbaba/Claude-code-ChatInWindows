@@ -2,7 +2,7 @@
 
 All notable changes to the Claude Code ChatUI extension will be documented in this file.
 
-## [5.0.4] - 2026-12-10
+## [6.0.4] - 2026-12-10
 
 ### Added
 - **Shared Claude Code project memory for Antigravity (`AgyMemoryBridge`)** — Antigravity now shares the workspace's native Claude Code auto-memory directory (`~/.claude/projects/<project>/memory/`, supporting git worktrees, `autoMemoryDirectory`, and Windows drive-letter casing) with zero Python dependencies and zero extra repo files. On the first turn of an Antigravity chat, a bounded hot slice of `MEMORY.md` (up to 80 lines / 6 KB) is injected automatically (skipped if the workspace already defines a `SessionStart` memory hook in `.agents/hooks.json`), while the managed runtime rules block supplies the directory path and bidirectional read/write protocol so new learnings written by Antigravity are immediately visible back in Claude Code. Controlled by `claudeCodeChatUI.agy.shareClaudeMemory` (default on) in Settings → Antigravity CLI
@@ -11,7 +11,7 @@ All notable changes to the Claude Code ChatUI extension will be documented in th
 ### Fixed
 - **Antigravity Windows environment banner** — removed the misleading `& "...\bash.exe" -lc "<command>"` inline example from `WindowsCompatibility.getEnvironmentInfo('agy')` that triggered PowerShell 5.1 native-argument quote stripping and stdin EOF hangs; aligned the banner with the `AGENTS.md` / `GEMINI.md` script-file and `NotificationTimeoutSeconds` guidance
 
-## [5.0.3] - 2026-12-08
+## [6.0.3] - 2026-12-08
 
 ### Fixed
 - **Antigravity auto-compaction** — `AgyProcessService` now injects `AGY_CLI_AUTO_COMPACT_OVERRIDE` from `claudeCodeChatUI.contextWindowTokens` (default `400000`, clamped to the model's context window), matching the Context Window indicator denominator and Claude CLI's `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. `AgyEventTranslator` now translates `agy`'s `checkpoint` step into `compact_boundary` (reporting pre-compaction tokens) so the chat renders the `🗜️ 已自动压缩` divider instead of silently dropping it
@@ -19,7 +19,9 @@ All notable changes to the Claude Code ChatUI extension will be documented in th
 - **Manual Compact state hygiene** — pre-compaction history now preserves engine, model, and dual-engine hand-off metadata (`AGY` / `AGY+CC` badges); parked session IDs and hand-off cursors are cleared on manual Compact; summary messages record their engine color; empty/failed compactions always reset `_isCompactMode` and dismiss the compacting banner; long Antigravity conversations are capped at 150K chars before summarizing to stay within `agy`'s 192 KB single-message limit
 - **Antigravity `/` slash commands in terminal** — launches `agy` directly with `-i /<command>` (and `--conversation <id>` when active) instead of sending a bare `agy /<command>` string that PowerShell and `agy` rejected
 
-## [5.0.2] - 2026-12-06
+## [6.0.2] - 2026-12-06
+
+> Note: Version numbers `5.0.x` were previously used by the isolated `legacy/v5-pty` branch (June 2026); the Antigravity dual-engine series on `main` uses `6.0.x`.
 
 ### Added
 - **Antigravity engine** — a `Claude Code | ✦ Antigravity` switch at the top of the model picker runs your chats through Google's Antigravity CLI (`agy`, 1.5.25+) with your Google AI Ultra subscription instead of the Claude CLI. Models are read from `agy models` (Gemini 4 Neon / Carbon / Hydrogen, plus Claude Opus 5.5 and Sonnet 5.5 via Antigravity quota) with per-model effort in Model Config, kept separate from your Claude choices. Replies, tool cards (read / write / edit / run_command / search / subagents / MCP), Plan First, Thinking Mode, language mode, `@` files, images and Restore checkpoint all work the same way; **switching engines keeps the chat in the window**: each engine continues its own CLI session, and the other engine's part of the conversation is handed over as a transcript with your next message (user/assistant text, tool calls as one-liners, capped at 40K characters), so you can alternate Claude Code and Antigravity in one chat. Antigravity bubbles are violet, History entries carry an `AGY` badge (`AGY+CC` when both engines took part)
